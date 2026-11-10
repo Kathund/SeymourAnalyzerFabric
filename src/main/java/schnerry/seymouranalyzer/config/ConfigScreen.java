@@ -82,6 +82,14 @@ public class ConfigScreen {
                 .setSaveConsumer(config::setColoredHexText)
                 .build());
 
+        analysisCategory.addEntry(entryBuilder.startBooleanToggle(
+                Component.literal("Hide Leading Hex Zeros"),
+                config.isHideLeadingTooltipZeros())
+                .setDefaultValue(false)
+                .setTooltip(Component.literal("Tooltip only: show #001111 as #1111 and #000000 as #0. Full color values are preserved."))
+                .setSaveConsumer(config::setHideLeadingTooltipZeros)
+                .build());
+
         // DB Compare Category
         ConfigCategory dbCompareCategory = builder.getOrCreateCategory(Component.literal("DB Compare"));
 

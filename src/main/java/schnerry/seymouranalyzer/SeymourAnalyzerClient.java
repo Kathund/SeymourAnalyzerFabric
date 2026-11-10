@@ -2,13 +2,17 @@ package schnerry.seymouranalyzer;
 
 import lombok.Getter;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import schnerry.seymouranalyzer.command.SeymourCommand;
 import schnerry.seymouranalyzer.data.ChecklistCacheGenerator;
 import schnerry.seymouranalyzer.data.CollectionManager;
+import schnerry.seymouranalyzer.data.ColorDataRebuildManager;
 import schnerry.seymouranalyzer.debug.ItemDebugger;
 import schnerry.seymouranalyzer.gambling.VisitorChatListener;
+import schnerry.seymouranalyzer.gambling.RollStatsManager;
 import schnerry.seymouranalyzer.gui.GuiScaleManager;
 import schnerry.seymouranalyzer.keybind.KeyBindings;
 import schnerry.seymouranalyzer.render.BlockHighlighter;
@@ -34,6 +38,8 @@ public class SeymourAnalyzerClient implements ClientModInitializer {
 
         // Initialize scanner
         chestScanner = new ChestScanner();
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> chestScanner.resetContainerTracking());
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> chestScanner.resetContainerTracking());
 
         // Initialize BlockHighlighter; actual world rendering now happens via DebugRendererMixin gizmos
         BlockHighlighter.getInstance();
@@ -51,7 +57,7 @@ public class SeymourAnalyzerClient implements ClientModInitializer {
         InfoBoxRenderer.getInstance();
         SeymourAnalyzer.LOGGER.info("Initialized InfoBoxRenderer");
 
-        // Initialize ItemDebugger (for /seymour debug command)
+        // Initialize ItemDebugger (for /seymour debug item).
         ItemDebugger.getInstance();
         SeymourAnalyzer.LOGGER.info("Initialized ItemDebugger");
 
@@ -72,16 +78,7 @@ public class SeymourAnalyzerClient implements ClientModInitializer {
         // Track the active Hypixel SkyBlock profile and profile ID.
         SkyBlockProfileTracker.register();
 
-        // Generate checklist caches on startup (runs async to avoid blocking)
-        new Thread(() -> {
-            try {
-                // Wait a bit to let collection load
-                Thread.sleep(1000);
-                ChecklistCacheGenerator.generateAllCaches();
-            } catch (Exception e) {
-                SeymourAnalyzer.LOGGER.error("Failed to generate initial checklist cache", e);
-            }
-        }, "ChecklistCacheInitializer").start();
+        ChecklistCacheGenerator.requestGeneration();
 
         // Register keybindings (Press O to open GUI)
         KeyBindings.register();
@@ -95,6 +92,7 @@ public class SeymourAnalyzerClient implements ClientModInitializer {
 
         // Register client tick for scanner
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            ColorDataRebuildManager.tick(client);
             if (client.player != null && client.level != null) {
                 chestScanner.tick(client);
                 TradeScanner.getInstance().tick(client);
@@ -107,10 +105,15 @@ public class SeymourAnalyzerClient implements ClientModInitializer {
             }
         });
 
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
+            if (!RollStatsManager.flushIfInitialized()) SeymourAnalyzer.LOGGER.error("Roll history still has unsaved data at shutdown");
+        });
+
         // Register shutdown hook to save collection on exit
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             SeymourAnalyzer.LOGGER.info("Saving collection on shutdown...");
             CollectionManager.getInstance().forceSync();
+            RollStatsManager.flushIfInitialized();
         }, "CollectionShutdownSaver"));
 
         SeymourAnalyzer.LOGGER.info("Seymour Analyzer client initialized!");

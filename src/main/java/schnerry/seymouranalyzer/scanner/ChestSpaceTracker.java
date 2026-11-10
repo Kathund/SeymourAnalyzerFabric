@@ -39,6 +39,7 @@ public class ChestSpaceTracker {
     private long lastSaveTime = 0;
     private static final long SAVE_DEBOUNCE_MS = 2000; // Wait 2 seconds after last change before saving
     private static final long INTERACTION_VALIDITY_MS = 1000;
+    private Object currentOpenScreen;
     private BlockPos currentOpenChestPos = null;
     private java.util.List<BlockPos> currentOpenChestPositions = new java.util.ArrayList<>();
     private BlockPos pendingStorageInteraction = null;
@@ -57,12 +58,20 @@ public class ChestSpaceTracker {
     }
 
     public ChestSpaceTracker() {
+        this(resolveCacheFile());
+    }
+
+    ChestSpaceTracker(File cacheFile) {
+        this.cacheFile = cacheFile;
+        load();
+    }
+
+    private static File resolveCacheFile() {
         File configDir = new File(FabricLoader.getInstance().getConfigDir().toFile(), "seymouranalyzer");
         if (!configDir.exists() && !configDir.mkdirs()) {
             SeymourAnalyzer.LOGGER.error("Failed to create seymouranalyzer config directory");
         }
-        this.cacheFile = new File(configDir, "chest_cache.json");
-        load();
+        return new File(configDir, "chest_cache.json");
     }
 
     public static ChestSpaceTracker getInstance() {
@@ -156,10 +165,9 @@ public class ChestSpaceTracker {
     /**
      * Update cache when a chest screen opens (live - highlights update immediately)
      */
-    public void onChestOpen(AbstractContainerScreen<?> screen, BlockPos chestPos) {
-        if (screen.getMenu() == null || chestPos == null) return;
-        currentOpenChestPos = chestPos;
-        currentOpenChestPositions = resolveConnectedChestBlocks(chestPos);
+    public void onChestOpen(AbstractContainerScreen<?> screen) {
+        if (screen != currentOpenScreen || screen.getMenu() == null || currentOpenChestPos == null) return;
+        currentOpenChestPositions = resolveConnectedChestBlocks(currentOpenChestPos);
         updateCurrentChestContents(screen);
     }
 
@@ -167,6 +175,8 @@ public class ChestSpaceTracker {
      * Stores the exact storage block clicked immediately before a container opens.
      */
     public void recordStorageInteraction(BlockHitResult hitResult) {
+        clearCurrentOpenChest();
+        recordStorageInteraction(null, System.currentTimeMillis());
         if (Minecraft.getInstance().level == null || hitResult == null) return;
 
         BlockPos pos = hitResult.getBlockPos();
@@ -178,29 +188,46 @@ public class ChestSpaceTracker {
             || block == Blocks.DROPPER
             || block == Blocks.DISPENSER
             || block instanceof ShulkerBoxBlock) {
-            pendingStorageInteraction = pos.immutable();
-            pendingStorageInteractionTime = System.currentTimeMillis();
+            recordStorageInteraction(pos, System.currentTimeMillis());
         }
     }
 
-    /**
-     * Returns the storage block that opened the current GUI, if it immediately
-     * followed a real block interaction.
-     */
-    public BlockPos consumePendingStorageInteraction() {
+    void recordStorageInteraction(BlockPos pos, long now) {
+        pendingStorageInteraction = pos == null ? null : pos.immutable();
+        pendingStorageInteractionTime = now;
+    }
+
+    private BlockPos consumePendingStorageInteraction(long now) {
         if (pendingStorageInteraction == null) return null;
 
         BlockPos result = pendingStorageInteraction;
         pendingStorageInteraction = null;
-        if (System.currentTimeMillis() - pendingStorageInteractionTime > INTERACTION_VALIDITY_MS) {
+        if (now < pendingStorageInteractionTime || now - pendingStorageInteractionTime > INTERACTION_VALIDITY_MS) {
             return null;
         }
         return result;
     }
 
+    boolean updateOpenContainer(Object screen, boolean allowed, long now) {
+        if (screen == currentOpenScreen) return false;
+        clearCurrentOpenChest();
+        currentOpenScreen = screen;
+        BlockPos clicked = consumePendingStorageInteraction(now);
+        if (screen != null && allowed && clicked != null) {
+            currentOpenChestPos = clicked;
+            currentOpenChestPositions.add(clicked);
+        }
+        return true;
+    }
+
+    public void reset() {
+        clearCurrentOpenChest();
+        recordStorageInteraction(null, 0);
+    }
+
     /** Refreshes slot usage for the chest that is currently open. */
     public void updateCurrentChestContents(AbstractContainerScreen<?> screen) {
-        if (screen.getMenu() == null || currentOpenChestPos == null) return;
+        if (screen != currentOpenScreen || screen.getMenu() == null || currentOpenChestPos == null) return;
 
         try {
             int containerSlots = Math.max(0, screen.getMenu().slots.size() - 36);
@@ -263,12 +290,13 @@ public class ChestSpaceTracker {
     }
 
     public void clearCurrentOpenChest() {
+        currentOpenScreen = null;
         currentOpenChestPos = null;
         currentOpenChestPositions.clear();
     }
 
-    public BlockPos getCurrentOpenChestPos() {
-        return currentOpenChestPos;
+    public BlockPos getCurrentOpenChestPos(Object screen) {
+        return screen == currentOpenScreen ? currentOpenChestPos : null;
     }
 
     public java.util.List<BlockPos> getCurrentOpenChestPositions() {

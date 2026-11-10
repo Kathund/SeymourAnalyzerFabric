@@ -38,8 +38,8 @@ dependencies {
 	implementation "me.shedaniel.cloth:cloth-config-fabric:${project.cloth_config_version}"
 
 	// Lombok
-	compileOnly 'org.projectlombok:lombok:1.18.38'
-	annotationProcessor 'org.projectlombok:lombok:1.18.38'
+	compileOnly 'org.projectlombok:lombok:1.18.48'
+	annotationProcessor 'org.projectlombok:lombok:1.18.48'
 
 	testImplementation 'org.junit.jupiter:junit-jupiter:5.14.1'
 	testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
@@ -47,6 +47,7 @@ dependencies {
 
 test {
 	useJUnitPlatform()
+	systemProperty 'joml.nounsafe', 'true'
 }
 
 processResources {

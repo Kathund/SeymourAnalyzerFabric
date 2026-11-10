@@ -79,6 +79,7 @@ public class GuiScaleManager {
      */
     private boolean isModScreen(Screen screen) {
         if (screen == null) return false;
+        if (screen instanceof ModScreen) return true;
 
         String className = screen.getClass().getName();
         // Check if it's in gui package or config package (for PriorityEditorScreen)

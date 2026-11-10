@@ -20,6 +20,7 @@ import schnerry.seymouranalyzer.data.CollectionManager;
 import schnerry.seymouranalyzer.data.ColorDatabase;
 import schnerry.seymouranalyzer.util.ColorMath;
 import schnerry.seymouranalyzer.util.SkyBlockProfileTracker;
+import schnerry.seymouranalyzer.util.StringUtility;
 
 import java.util.*;
 import java.util.regex.Pattern;
@@ -32,6 +33,8 @@ import java.util.stream.Collectors;
 public class DatabaseScreen extends ModScreen {
     private List<ArmorPiece> allPieces = new ArrayList<>();
     private List<ArmorPiece> filteredPieces = new ArrayList<>();
+    private long collectionRevision = -1;
+    private CollectionCounts collectionCounts = new CollectionCounts(0, 0, 0, 0, 0);
     private int scrollOffset = 0;
     private static final int ROW_HEIGHT = 20;
     private static final int HEADER_Y = 50;
@@ -63,6 +66,7 @@ public class DatabaseScreen extends ModScreen {
     private VisibilityMode customsMode = VisibilityMode.SHOW;
     private String selectedProfileId = SkyBlockProfileTracker.ALL_PROFILES;
     private boolean profileDropdownOpen;
+    private final ProfileDropdown profileDropdown = new ProfileDropdown();
 
     private enum VisibilityMode {
         SHOW,
@@ -162,10 +166,6 @@ public class DatabaseScreen extends ModScreen {
         // Restore active search values
         activeHexSearch  = savedHexSearchText;
         activeTextSearch = savedSearchText;
-        if (searchField != null && !savedSearchText.isEmpty())
-            searchField.setValue(savedSearchText);
-        if (hexSearchField != null && !savedHexSearchText.isEmpty())
-            hexSearchField.setValue(savedHexSearchText);
         // scrollOffset restored after filterAndSort()
     }
 
@@ -195,6 +195,7 @@ public class DatabaseScreen extends ModScreen {
     }
 
     private void loadPieces() {
+        collectionRevision = CollectionManager.getInstance().getRevision();
         Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
         allPieces = new ArrayList<>(collection.values());
 
@@ -210,6 +211,7 @@ public class DatabaseScreen extends ModScreen {
 
         SeymourAnalyzer.LOGGER.info("Loaded {} pieces into database GUI", allPieces.size());
         filteredPieces = new ArrayList<>(allPieces);
+        updateCollectionCounts();
     }
 
     @Override
@@ -261,7 +263,12 @@ public class DatabaseScreen extends ModScreen {
         hexSearchField.setMaxLength(6);
         hexSearchField.setHint(Component.literal("Hex search (ΔE<5)..."));
         hexSearchField.setResponder(text -> {
-            activeHexSearch = text.toUpperCase().replace("#", "");
+            String nextSearch = text.toUpperCase().replace("#", "");
+            if (!nextSearch.equals(activeHexSearch) && nextSearch.matches("[0-9A-F]{6}")) {
+                sortColumn = "distance";
+                sortAscending = true;
+            }
+            activeHexSearch = nextSearch;
             filterAndSort();
         });
         this.addRenderableWidget(hexSearchField);
@@ -287,6 +294,7 @@ public class DatabaseScreen extends ModScreen {
             Component.literal("Profile: " + SkyBlockProfileTracker.getProfileLabel(selectedProfileId)),
             button -> {
                 profileDropdownOpen = !profileDropdownOpen;
+                if (profileDropdownOpen) profileDropdown.reset();
                 this.rebuildWidgets();
             })
             .bounds(260, 10, 145, 20)
@@ -382,9 +390,6 @@ public class DatabaseScreen extends ModScreen {
         // Only on the FIRST init() – not on rebuildWidgets() calls (would overwrite live state)
         else if (rememberPosition && !commandSearchProcessed && isFirstInit) {
             restoreSavedState();
-            // activeHexSearch/activeTextSearch will be synced from field values set in restoreSavedState
-            activeHexSearch = hexSearchField.getValue().toUpperCase().replace("#", "");
-            activeTextSearch = searchField.getValue();
         }
         // If no pending search but we had previous text, restore it (GUI scale re-init)
         // isFirstInit is false here on rebuildWidgets, but previousText values are set →
@@ -398,17 +403,12 @@ public class DatabaseScreen extends ModScreen {
             }
         }
 
-        // Now sync activeHexSearch / activeTextSearch into the actual fields and apply filters
+        hexSearchField.setValue(activeHexSearch);
+        searchField.setValue(activeTextSearch);
         if (!activeHexSearch.isEmpty() && activeHexSearch.matches("[0-9A-F]{6}")) {
-            hexSearchField.setValue(activeHexSearch);
             this.setFocused(hexSearchField);
             hexSearchField.setFocused(true);
-            if (!"distance".equals(sortColumn)) {
-                sortColumn = "distance";
-                sortAscending = true;
-            }
         } else if (!activeTextSearch.isEmpty()) {
-            searchField.setValue(activeTextSearch);
             this.setFocused(searchField);
             searchField.setFocused(true);
         }
@@ -427,6 +427,15 @@ public class DatabaseScreen extends ModScreen {
     public void render(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, float delta) {
         // Don't fill ANY background - let default background show through
         // Text renders correctly without background fills covering it
+
+        if (collectionRevision != CollectionManager.getInstance().getRevision()) {
+            int previousOffset = scrollOffset;
+            contextMenu = null;
+            loadPieces();
+            filterAndSort();
+            scrollOffset = Math.min(previousOffset, Math.max(0, filteredPieces.size() -
+                Math.max(1, (this.height - START_Y - 40) / ROW_HEIGHT)));
+        }
 
         // Check if shift is held and update expanded piece
         updateExpandedPiece(mouseX, mouseY);
@@ -474,51 +483,14 @@ public class DatabaseScreen extends ModScreen {
             guiGraphics.text(this.font, filteredEnd, infoX, 19, 0xFF888888);
         }
 
-        // Calculate tier counts
-        int t1Normal = 0, t1Fade = 0, t2Normal = 0, t2Fade = 0, dupes = 0;
-        Map<String, Integer> hexCounts = new HashMap<>();
-
-        for (ArmorPiece piece : allPieces) {
-            // Count hex occurrences for dupes
-            String hex = piece.getHexcode();
-            hexCounts.put(hex, hexCounts.getOrDefault(hex, 0) + 1);
-
-            if (piece.getBestMatch() != null) {
-                double deltaE = piece.getBestMatch().deltaE;
-                boolean isFade = checkFadeDye(piece.getBestMatch().colorName);
-                boolean isCustom = ClothConfig.getInstance().getCustomColors().containsKey(piece.getBestMatch().colorName);
-
-                if (deltaE <= 2) {
-                    if (isCustom || !isFade) {
-                        t1Normal++;
-                    } else {
-                        t1Fade++;
-                    }
-                } else if (deltaE <= 5) {
-                    if (isFade && !isCustom) {
-                        t2Fade++;
-                    } else {
-                        t2Normal++;
-                    }
-                }
-            }
-        }
-
-        // Count actual dupes
-        for (ArmorPiece piece : allPieces) {
-            if (hexCounts.getOrDefault(piece.getHexcode(), 0) > 1) {
-                dupes++;
-            }
-        }
-
         // Display tier counts (two rows) - calculate total width first, then center
         // Row 1: T1, T2, Dupes
         String t1Label = "T1: ";
-        String t1Value = String.valueOf(t1Normal);
+        String t1Value = String.valueOf(collectionCounts.t1Normal());
         String t2Label = "T2: ";
-        String t2Value = String.valueOf(t2Normal);
+        String t2Value = String.valueOf(collectionCounts.t2Normal());
         String dupesLabel = "Dupes: ";
-        String dupesValue = String.valueOf(dupes);
+        String dupesValue = String.valueOf(collectionCounts.dupes());
 
         int row1Width = this.font.width(t1Label) +
                        this.font.width(t1Value) + 10 +
@@ -544,9 +516,9 @@ public class DatabaseScreen extends ModScreen {
 
         // Row 2: T1 Fade, T2 Fade
         String t1FadeLabel = "T1 Fade: ";
-        String t1FadeValue = String.valueOf(t1Fade);
+        String t1FadeValue = String.valueOf(collectionCounts.t1Fade());
         String t2FadeLabel = "T2 Fade: ";
-        String t2FadeValue = String.valueOf(t2Fade);
+        String t2FadeValue = String.valueOf(collectionCounts.t2Fade());
 
         int row2Width = this.font.width(t1FadeLabel) +
                        this.font.width(t1FadeValue) + 10 +
@@ -691,28 +663,8 @@ public class DatabaseScreen extends ModScreen {
 
     private void renderProfileDropdownOverlay(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY) {
         if (!profileDropdownOpen) return;
-
-        guiGraphics.fill(0, 0, this.width, this.height, 0x90000000);
-
-        int x = 280;
-        int y = 10;
-        int width = 145;
-        drawProfileDropdownButton(guiGraphics, x, y, width,
-            "Profile: " + SkyBlockProfileTracker.getProfileLabel(selectedProfileId), false);
-
-        int optionY = y + 20;
-        for (String profileId : SkyBlockProfileTracker.getProfileOptions()) {
-            String label = SkyBlockProfileTracker.getProfileLabel(profileId);
-            drawProfileDropdownButton(guiGraphics, x, optionY, width, label, profileId.equals(selectedProfileId));
-            optionY += 20;
-        }
-    }
-
-    private void drawProfileDropdownButton(GuiGraphicsExtractor guiGraphics, int x, int y, int width,
-                                           String label, boolean selected) {
-        guiGraphics.fill(x, y, x + width, y + 20, 0xFF808080);
-        guiGraphics.fill(x + 1, y + 1, x + width - 1, y + 19, 0xFF303030);
-        guiGraphics.centeredText(this.font, selected ? "\u00a7a" + label : label, x + width / 2, y + 6, 0xFFFFFFFF);
+        profileDropdown.renderModal(guiGraphics, this.font, this.width, this.height,
+            260, 10, 145, 20, selectedProfileId);
     }
 
     private void drawPieceRow(GuiGraphicsExtractor guiGraphics, ArmorPiece piece, int y) {
@@ -1133,6 +1085,11 @@ public class DatabaseScreen extends ModScreen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        if (profileDropdownOpen) {
+            profileDropdown.scroll(verticalAmount, this.width, this.height, 260, 10, 145, 20);
+            this.rebuildWidgets();
+            return true;
+        }
         // Calculate max visible rows dynamically
         int availableHeight = this.height - START_Y - 40;
         int maxVisibleRows = Math.max(1, availableHeight / ROW_HEIGHT);
@@ -1149,6 +1106,7 @@ public class DatabaseScreen extends ModScreen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent click, double deltaX, double deltaY) {
+        if (profileDropdownOpen) return true;
         if (isDraggingScrollbar && click.button() == 0) {
             int availableHeight = this.height - START_Y - 40;
             int maxVisibleRows = Math.max(1, availableHeight / ROW_HEIGHT);
@@ -1175,7 +1133,56 @@ public class DatabaseScreen extends ModScreen {
         return super.mouseReleased(click);
     }
 
+    record CollectionCounts(int t1Normal, int t1Fade, int t2Normal, int t2Fade, int dupes) {
+        static CollectionCounts calculate(Collection<ArmorPiece> pieces, java.util.function.Predicate<String> fadeDye,
+                                          Set<String> customColors) {
+            int t1Normal = 0, t1Fade = 0, t2Normal = 0, t2Fade = 0, dupes = 0;
+            Map<String, Integer> hexCounts = new HashMap<>();
+
+            for (ArmorPiece piece : pieces) {
+                // Count hex occurrences for dupes
+                String hex = piece.getHexcode();
+                hexCounts.put(hex, hexCounts.getOrDefault(hex, 0) + 1);
+
+                if (piece.getBestMatch() != null) {
+                    double deltaE = piece.getBestMatch().deltaE;
+                    boolean isFade = fadeDye.test(piece.getBestMatch().colorName);
+                    boolean isCustom = customColors.contains(piece.getBestMatch().colorName);
+
+                    if (deltaE <= 2) {
+                        if (isCustom || !isFade) {
+                            t1Normal++;
+                        } else {
+                            t1Fade++;
+                        }
+                    } else if (deltaE <= 5) {
+                        if (isFade && !isCustom) {
+                            t2Fade++;
+                        } else {
+                            t2Normal++;
+                        }
+                    }
+                }
+            }
+
+            // Count actual dupes
+            for (ArmorPiece piece : pieces) {
+                if (hexCounts.getOrDefault(piece.getHexcode(), 0) > 1) {
+                    dupes++;
+                }
+            }
+
+            return new CollectionCounts(t1Normal, t1Fade, t2Normal, t2Fade, dupes);
+        }
+    }
+
+    private void updateCollectionCounts() {
+        collectionCounts = CollectionCounts.calculate(allPieces, this::checkFadeDye,
+            ClothConfig.getInstance().getCustomColors().keySet());
+    }
+
     private void filterAndSort() {
+        updateCollectionCounts();
         // Start with all pieces
         List<ArmorPiece> result = new ArrayList<>(allPieces);
 
@@ -1215,38 +1222,10 @@ public class DatabaseScreen extends ModScreen {
         String searchText = searchField != null ? searchField.getValue() : "";
         if (!searchText.isEmpty()) {
             String searchLower = searchText.toLowerCase();
-            String searchUpper = searchText.toUpperCase();
 
-            // Check if this is a hex pattern with wildcards (X/W/Y/Z), length must be 6 and only allowed chars
-            boolean hasWildcard = searchUpper.length() == 6 && searchUpper.matches("[0-9A-FWXYZ]+");
+            Pattern compiled = StringUtility.compileHexSearchPattern(searchText.toUpperCase());
 
-            if (hasWildcard) {
-                // Build regex pattern from wildcard search. Support bound wildcards W/Y/Z which must match
-                // the same hex digit for every occurrence (use capturing groups + backreferences).
-                StringBuilder regexBuilder = new StringBuilder("^");
-                Map<Character, Integer> groupMap = new HashMap<>();
-                int nextGroup = 1;
-
-                for (int i = 0; i < 6; i++) {
-                    char c = searchUpper.charAt(i);
-                    if (c == 'X') {
-                        regexBuilder.append("[0-9A-F]");
-                    } else if (c == 'W' || c == 'Y' || c == 'Z') {
-                        if (!groupMap.containsKey(c)) {
-                            groupMap.put(c, nextGroup++);
-                            regexBuilder.append("([0-9A-F])");
-                        } else {
-                            // backreference to previously captured group
-                            regexBuilder.append("\\").append(groupMap.get(c));
-                        }
-                    } else {
-                        // literal hex char
-                        regexBuilder.append(c);
-                    }
-                }
-                regexBuilder.append("$");
-                final Pattern compiled = Pattern.compile(regexBuilder.toString());
-
+            if (compiled != null) {
                 result = result.stream()
                     .filter(piece -> {
                         String hexClean = piece.getHexcode().replace("#", "").toUpperCase();
@@ -1305,18 +1284,30 @@ public class DatabaseScreen extends ModScreen {
                 })
                 .collect(Collectors.toList());
 
-            // Automatically sort by distance when hex search is active
-            sortColumn = "distance";
-            sortAscending = true;
         }
 
         // Apply sorting
         if (sortColumn != null) {
-            result.sort(getComparator(sortColumn, sortAscending));
+            if (showDupesOnly && "deltaE".equals(sortColumn)) sortDuplicateGroupsByDelta(result, sortAscending);
+            else result.sort(getComparator(sortColumn, sortAscending));
         }
 
         filteredPieces = result;
         scrollOffset = 0;
+    }
+
+    static void sortDuplicateGroupsByDelta(List<ArmorPiece> pieces, boolean ascending) {
+        Map<String, Double> groupDelta = new HashMap<>();
+        for (ArmorPiece piece : pieces) groupDelta.merge(piece.getHexcode(), matchDelta(piece), Math::min);
+        Comparator<ArmorPiece> comparator = Comparator.comparingDouble(
+            (ArmorPiece piece) -> groupDelta.get(piece.getHexcode()));
+        comparator = comparator.thenComparing(ArmorPiece::getHexcode, Comparator.nullsFirst(String::compareTo))
+            .thenComparingDouble(DatabaseScreen::matchDelta);
+        pieces.sort(ascending ? comparator : comparator.reversed());
+    }
+
+    private static double matchDelta(ArmorPiece piece) {
+        return piece.getBestMatch() == null ? 999.0 : piece.getBestMatch().deltaE;
     }
 
     private Comparator<ArmorPiece> getComparator(String column, boolean ascending) {
@@ -1326,9 +1317,7 @@ public class DatabaseScreen extends ModScreen {
             case "match" -> Comparator.comparing(p ->
                 p.getBestMatch() != null ? p.getBestMatch().colorName.toLowerCase() : ""
             );
-            case "deltaE" -> Comparator.comparingDouble(p ->
-                p.getBestMatch() != null ? p.getBestMatch().deltaE : 999.0
-            );
+            case "deltaE" -> Comparator.comparingDouble(DatabaseScreen::matchDelta);
             case "absolute" -> Comparator.comparingInt(p ->
                 p.getBestMatch() != null ? p.getBestMatch().absoluteDistance : 999
             );
@@ -1522,25 +1511,12 @@ public class DatabaseScreen extends ModScreen {
 
     private void handleProfileDropdownClick(double mouseX, double mouseY, int button) {
         if (button != 0) return;
-
-        int x = 280;
-        int y = 10;
-        int width = 145;
-        if (mouseX >= x && mouseX <= x + width && mouseY >= y && mouseY < y + 20) {
-            profileDropdownOpen = false;
-            this.rebuildWidgets();
-            return;
-        }
-
-        List<String> profileOptions = SkyBlockProfileTracker.getProfileOptions();
-        int optionsY = y + 20;
-        if (mouseX >= x && mouseX <= x + width
-                && mouseY >= optionsY && mouseY < optionsY + profileOptions.size() * 20) {
-            int optionIndex = ((int) mouseY - optionsY) / 20;
-            selectedProfileId = profileOptions.get(optionIndex);
+        profileDropdown.getSelectedOption(mouseX, mouseY, this.width, this.height,
+            260, 10, 145, 20).ifPresent(profileId -> {
+            selectedProfileId = profileId;
             scrollOffset = 0;
             filterAndSort();
-        }
+        });
 
         profileDropdownOpen = false;
         this.rebuildWidgets();

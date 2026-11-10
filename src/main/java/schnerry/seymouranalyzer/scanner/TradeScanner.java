@@ -1,6 +1,7 @@
 package schnerry.seymouranalyzer.scanner;
 
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.network.chat.ClickEvent;
@@ -17,6 +18,7 @@ import schnerry.seymouranalyzer.data.ArmorPiece;
 import schnerry.seymouranalyzer.data.CollectionManager;
 import schnerry.seymouranalyzer.util.ItemStackUtils;
 import schnerry.seymouranalyzer.util.StringUtility;
+import schnerry.seymouranalyzer.util.SkyBlockProfileTracker;
 
 import java.util.*;
 
@@ -45,6 +47,7 @@ public class TradeScanner {
     // ── Live state ────────────────────────────────────────────────────────────
     private boolean tradeActive       = false;
     private String  tradePartner      = "";
+    private String  tradeProfileId;
     private int     tickCounter       = 0;
     private boolean completionPending = false; // chat fired before screen closed
     private long    lastTradeClosedMs = 0;     // timestamp of last trade-screen close
@@ -63,7 +66,7 @@ public class TradeScanner {
     private final Deque<ScanBadge>  removeBadgeHistory = new ArrayDeque<>();
 
     // ── Singleton ─────────────────────────────────────────────────────────────
-    private TradeScanner() {}
+    TradeScanner() {}
 
     public static TradeScanner getInstance() {
         if (INSTANCE == null) INSTANCE = new TradeScanner();
@@ -73,6 +76,8 @@ public class TradeScanner {
     // ── Registration ──────────────────────────────────────────────────────────
     public static void register() {
         TradeScanner ts = getInstance();
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> ts.resetTrade());
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> ts.resetTrade());
 
         // Chat event – fires when server sends any game message
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
@@ -104,7 +109,7 @@ public class TradeScanner {
                 lastLoggedScreen = screen;
             }
 
-            if (cleanTitle.contains(TRADE_TITLE_PREFIX.trim()) || isHypixelTradeTitle(cleanTitle)) {
+            if (isHypixelTradeTitle(cleanTitle)) {
                 // Extract partner name
                 String partner;
                 if (cleanTitle.contains(TRADE_TITLE_PREFIX.trim())) {
@@ -118,12 +123,7 @@ public class TradeScanner {
                 }
 
                 if (!tradeActive) {
-                    tradeActive = true;
-                    tradePartner = partner;
-                    completionPending = false;
-                    incomingPieces.clear();
-                    outgoingUuids.clear();
-                    tickCounter = 0;
+                    beginTrade(partner, SkyBlockProfileTracker.getActiveProfileId().orElse(null));
 
                     // Snapshot player inventory so we can tell "mine" from "theirs"
                     playerInventorySnapshot.clear();
@@ -164,11 +164,30 @@ public class TradeScanner {
     // Screen reference used purely for "log once per screen" deduplication
     private AbstractContainerScreen<?> lastLoggedScreen = null;
 
-    /**
-     * Detects Hypixel's trade screen whose title is "You          PlayerName"
-     * (left = "You", right = partner name, separated by many spaces).
-     */
+    void beginTrade(String partner, String profileId) {
+        resetTrade();
+        tradeActive = true;
+        tradePartner = partner;
+        tradeProfileId = profileId;
+    }
+
+    void resetTrade() {
+        tradeActive = false;
+        tradePartner = "";
+        tradeProfileId = null;
+        tickCounter = 0;
+        completionPending = false;
+        lastTradeClosedMs = 0;
+        lastLoggedScreen = null;
+        incomingPieces.clear();
+        outgoingUuids.clear();
+        playerInventorySnapshot.clear();
+    }
+
+    /** Recognizes both supported Hypixel trade titles, including formatted titles. */
     public static boolean isHypixelTradeTitle(String cleanTitle) {
+        cleanTitle = StringUtility.removeFormatting(cleanTitle).trim();
+        if (cleanTitle.contains(TRADE_TITLE_PREFIX.trim())) return true;
         if (!cleanTitle.startsWith(TRADE_TITLE_YOU)) return false;
         // Must have at least 2 spaces (the multi-space separator) and a trailing word
         String after = cleanTitle.substring(TRADE_TITLE_YOU.length());
@@ -227,34 +246,15 @@ public class TradeScanner {
             ColorAnalyzer.AnalysisResult analysis = ColorAnalyzer.getInstance().analyzeArmorColor(hex, itemName);
             if (analysis == null) return null;
 
-            ColorAnalyzer.ColorMatch best = analysis.bestMatch();
-            int itemRgb   = Integer.parseInt(hex, 16);
-            int targetRgb = Integer.parseInt(best.targetHex(), 16);
-            int absDist   = Math.abs(((itemRgb >> 16) & 0xFF) - ((targetRgb >> 16) & 0xFF))
-                          + Math.abs(((itemRgb >>  8) & 0xFF) - ((targetRgb >>  8) & 0xFF))
-                          + Math.abs(( itemRgb        & 0xFF) - ( targetRgb        & 0xFF));
-
             String wordMatch      = PatternDetector.getInstance().detectWordMatch(hex);
             String specialPattern = PatternDetector.getInstance().detectPattern(hex);
-
-            List<ArmorPiece.ColorMatch> top3 = new ArrayList<>();
-            for (int m = 0; m < 3 && m < analysis.top3Matches().size(); m++) {
-                ColorAnalyzer.ColorMatch cm = analysis.top3Matches().get(m);
-                int cmRgb = Integer.parseInt(cm.targetHex(), 16);
-                int cmDist = Math.abs(((itemRgb >> 16) & 0xFF) - ((cmRgb >> 16) & 0xFF))
-                           + Math.abs(((itemRgb >>  8) & 0xFF) - ((cmRgb >>  8) & 0xFF))
-                           + Math.abs(( itemRgb        & 0xFF) - ( cmRgb        & 0xFF));
-                top3.add(new ArmorPiece.ColorMatch(cm.name(), cm.targetHex(), cm.deltaE(), cmDist, cm.tier()));
-            }
 
             ArmorPiece piece = new ArmorPiece();
             piece.setPieceName(StringUtility.removeFormatting(itemName));
             piece.setUuid(uuid);
             piece.setHexcode(hex);
             piece.setSpecialPattern(specialPattern);
-            piece.setBestMatch(new ArmorPiece.BestMatch(
-                best.name(), best.targetHex(), best.deltaE(), absDist, analysis.tier()));
-            piece.setAllMatches(top3);
+            piece.applyAnalysis(analysis);
             piece.setWordMatch(wordMatch);
             piece.setTimestamp(System.currentTimeMillis());
             return piece;
@@ -279,7 +279,7 @@ public class TradeScanner {
         // Do a final scan right now so data is fresh
         if (mc.gui.screen() instanceof AbstractContainerScreen<?> screen) {
             String cleanTitle = screen.getTitle().getString().replaceAll("§.", "");
-            if (cleanTitle.contains(TRADE_TITLE_PREFIX.trim()) || isHypixelTradeTitle(cleanTitle)) {
+            if (isHypixelTradeTitle(cleanTitle)) {
             scanTradeSlots(mc, screen);
             }
         }
@@ -302,7 +302,7 @@ public class TradeScanner {
         // ── [Add X received pieces] ───────────────────────────────────────────
         if (!incomingPieces.isEmpty()) {
             String badgeId = UUID.randomUUID().toString();
-            TradeBadge badge = new TradeBadge(badgeId, new ArrayList<>(incomingPieces.values()), tradePartner);
+            TradeBadge badge = createAddBadge(badgeId);
             storeAddBadge(badge);
 
             int n = incomingPieces.size();
@@ -338,15 +338,17 @@ public class TradeScanner {
         }
 
         // Reset trade state
-        tradeActive = false;
-        incomingPieces.clear();
-        outgoingUuids.clear();
+        resetTrade();
     }
 
     // ── Badge storage helpers ─────────────────────────────────────────────────
-    private void storeAddBadge(TradeBadge badge) {
+    void storeAddBadge(TradeBadge badge) {
         addBadgeHistory.addFirst(badge);
         if (addBadgeHistory.size() > MAX_TRADE_BADGES) addBadgeHistory.removeLast();
+    }
+
+    TradeBadge createAddBadge(String badgeId) {
+        return new TradeBadge(badgeId, new ArrayList<>(incomingPieces.values()), tradePartner, tradeProfileId);
     }
 
     private void storeRemoveBadge(ScanBadge badge) {
@@ -372,6 +374,21 @@ public class TradeScanner {
         addBadgeHistory.removeIf(b -> b.getBadgeId().equals(badgeId));
     }
 
+    public int addReceivedPieces(String badgeId, CollectionManager collection) {
+        TradeBadge badge = getAddBadge(badgeId);
+        if (badge == null) return -1;
+        int added = 0;
+        for (ArmorPiece piece : badge.getPieces()) {
+            if (!collection.hasPiece(piece.getUuid())) {
+                collection.addPiece(piece, badge.getProfileId());
+                added++;
+            }
+        }
+        removeAddBadge(badgeId);
+        collection.forceSync();
+        return added;
+    }
+
     public void removeRemoveBadge(String badgeId) {
         removeBadgeHistory.removeIf(b -> b.getBadgeId().equals(badgeId));
     }
@@ -381,16 +398,19 @@ public class TradeScanner {
         private final String badgeId;
         private final List<ArmorPiece> pieces;
         private final String tradePartner;
+        private final String profileId;
 
-        public TradeBadge(String badgeId, List<ArmorPiece> pieces, String tradePartner) {
+        public TradeBadge(String badgeId, List<ArmorPiece> pieces, String tradePartner, String profileId) {
             this.badgeId      = badgeId;
-            this.pieces       = Collections.unmodifiableList(pieces);
+            this.pieces       = List.copyOf(pieces);
             this.tradePartner = tradePartner;
+            this.profileId = profileId;
         }
 
         public String         getBadgeId()     { return badgeId; }
         public List<ArmorPiece> getPieces()    { return pieces; }
         public String         getTradePartner(){ return tradePartner; }
+        public String         getProfileId()   { return profileId; }
         public int            size()           { return pieces.size(); }
     }
 }

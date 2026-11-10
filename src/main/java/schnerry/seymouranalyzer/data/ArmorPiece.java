@@ -2,6 +2,7 @@ package schnerry.seymouranalyzer.data;
 
 import lombok.Getter;
 import lombok.Setter;
+import schnerry.seymouranalyzer.analyzer.ColorAnalyzer;
 
 import java.util.List;
 
@@ -21,6 +22,10 @@ public class ArmorPiece {
     private String specialPattern;
     private long timestamp; // Hypixel Skyblock timestamp
     private String profileId;
+
+    public boolean isProfileUnassigned() {
+        return profileId == null || profileId.isBlank();
+    }
 
     // Transient fields for hex search (not serialized)
     private transient String cachedSearchHex;
@@ -74,6 +79,63 @@ public class ArmorPiece {
             this.absoluteDistance = absoluteDistance;
             this.tier = tier;
         }
+    }
+
+    public ArmorPiece copy() {
+        ArmorPiece copy = new ArmorPiece();
+        copy.uuid = uuid;
+        copy.pieceName = pieceName;
+        copy.hexcode = hexcode;
+        copy.profileId = profileId;
+        copy.timestamp = timestamp;
+        copy.wordMatch = wordMatch;
+        copy.specialPattern = specialPattern;
+        if (chestLocation != null) copy.chestLocation = new ChestLocation(chestLocation.x, chestLocation.y, chestLocation.z);
+        if (bestMatch != null) copy.bestMatch = new BestMatch(bestMatch.colorName, bestMatch.targetHex,
+            bestMatch.deltaE, bestMatch.absoluteDistance, bestMatch.tier);
+        if (allMatches != null) {
+            copy.allMatches = new java.util.ArrayList<>(allMatches.size());
+            for (ColorMatch match : allMatches) {
+                if (match == null) {
+                    copy.allMatches.add(null);
+                    continue;
+                }
+                ColorMatch copied = new ColorMatch(match.colorName, match.targetHex, match.deltaE,
+                    match.absoluteDistance, match.tier);
+                copied.isCustom = match.isCustom;
+                copied.isFade = match.isFade;
+                copy.allMatches.add(copied);
+            }
+        }
+        return copy;
+    }
+
+    public void applyAnalysis(ColorAnalyzer.AnalysisResult analysis) {
+        applyBestMatch(analysis);
+        applyTopMatches(analysis.top3Matches());
+    }
+
+    public void applyBestMatch(ColorAnalyzer.AnalysisResult analysis) {
+        var match = analysis.bestMatch();
+        if (match != null) setBestMatch(match.name(), match.targetHex(), match.deltaE(), match.absoluteDistance(), analysis.tier());
+    }
+
+    public void applyTopMatches(List<ColorAnalyzer.ColorMatch> matches) {
+        allMatches = matches == null ? null : matches.stream().limit(3).map(match -> {
+            ColorMatch stored = new ColorMatch(match.name(), match.targetHex(), match.deltaE(), match.absoluteDistance(), match.tier());
+            stored.isCustom = match.isCustom();
+            stored.isFade = match.isFade();
+            return stored;
+        }).collect(java.util.stream.Collectors.toCollection(java.util.ArrayList::new));
+    }
+
+    public String toExportLine() {
+        String name = pieceName != null ? pieceName : "Unknown";
+        String hex = hexcode != null ? "#" + hexcode.toUpperCase() : "#??????";
+        String top = bestMatch == null ? "N/A" : bestMatch.colorName + " (ΔE: "
+            + String.format("%.2f", bestMatch.deltaE) + " | Abs: " + bestMatch.absoluteDistance + ")";
+        return name + " | " + hex + " | Top: " + top
+            + (specialPattern != null ? " | Pattern: " + specialPattern : "") + "\n";
     }
 
     // Convenience method for rebuild commands

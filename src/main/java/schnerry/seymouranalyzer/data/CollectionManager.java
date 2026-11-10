@@ -11,11 +11,18 @@ import schnerry.seymouranalyzer.gui.GuiScaleManager;
 import schnerry.seymouranalyzer.render.HexTooltipRenderer;
 import schnerry.seymouranalyzer.scanner.ChestScanner;
 import schnerry.seymouranalyzer.util.SkyBlockProfileTracker;
+import schnerry.seymouranalyzer.util.AtomicFiles;
 
 import java.io.File;
-import java.io.FileReader;
-import java.io.FileWriter;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.HashMap;
 import java.util.Map;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.function.BooleanSupplier;
+import schnerry.seymouranalyzer.render.ItemSlotHighlighter;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -44,10 +51,14 @@ public class CollectionManager {
     private final AtomicBoolean saveQueued = new AtomicBoolean(false);
     private final AtomicLong changeVersion = new AtomicLong();
     private final Object saveLock = new Object();
-    private boolean unsupportedDatabaseVersion;
+    private volatile boolean unsupportedDatabaseVersion;
+    private volatile boolean loadFailed;
+    @Getter
+    private int colorDataVersion;
     private long lastSaveTime = 0;
     private static final long SAVE_DEBOUNCE_MS = 2000; // Wait 2 seconds after last change before saving
-    private int lastCollectionSize = 0; // Track size to detect changes
+    private final AtomicLong checklistRevision = new AtomicLong();
+    private volatile long lastChecklistRevision = -1;
 
     private CollectionManager() {
         this(resolveCollectionFile());
@@ -74,41 +85,54 @@ public class CollectionManager {
     }
 
     public void load() {
-        try {
-            if (collectionFile.exists()) {
-                JsonObject json;
-                try (FileReader reader = new FileReader(collectionFile)) {
-                    json = GSON.fromJson(reader, JsonObject.class);
-                }
-                int version = json.has("databaseVersion") ? json.get("databaseVersion").getAsInt() : 0;
-                if (version > DataVersions.DATABASE) {
-                    unsupportedDatabaseVersion = true;
-                    SeymourAnalyzer.LOGGER.error("Collection database version {} is newer than supported version {}; refusing to overwrite it",
-                        version, DataVersions.DATABASE);
-                    return;
-                }
-                JsonObject pieces = json.has("pieces") ? json.getAsJsonObject("pieces") : json;
-                pieces.entrySet().forEach(entry -> {
-                    try {
-                        ArmorPiece piece = GSON.fromJson(entry.getValue(), ArmorPiece.class);
-                        collection.put(entry.getKey(), piece);
-                    } catch (Exception e) {
-                        SeymourAnalyzer.LOGGER.warn("Failed to parse armor piece: " + entry.getKey(), e);
+        synchronized (saveLock) {
+            loadFailed = true;
+            try {
+                Map<String, ArmorPiece> loaded = new HashMap<>();
+                int version = DataVersions.DATABASE;
+                int loadedColorVersion = DataVersions.COLORS;
+                if (!Files.notExists(collectionFile.toPath())) {
+                    JsonObject json;
+                    try (Reader reader = Files.newBufferedReader(collectionFile.toPath(), StandardCharsets.UTF_8)) {
+                        json = GSON.fromJson(reader, JsonObject.class);
                     }
-                });
-                if (version < DataVersions.DATABASE) {
-                    isDirty.set(true);
-                    SeymourAnalyzer.LOGGER.info("Loaded legacy collection database; it will be migrated to version {}", DataVersions.DATABASE);
+                    if (json == null) throw new IllegalArgumentException("Collection must be a JSON object");
+                    version = json.has("databaseVersion") ? json.get("databaseVersion").getAsBigDecimal().intValueExact() : 0;
+                    if (version > DataVersions.DATABASE) {
+                        unsupportedDatabaseVersion = true;
+                        SeymourAnalyzer.LOGGER.error("Collection database version {} is newer than supported version {}; refusing to overwrite it",
+                            version, DataVersions.DATABASE);
+                        return;
+                    }
+                    JsonObject pieces = json.has("pieces") ? json.getAsJsonObject("pieces") : json;
+                    loadedColorVersion = json.has("pieces") && json.has("colorDataVersion")
+                        ? json.get("colorDataVersion").getAsBigDecimal().intValueExact() : 0;
+                    if (pieces == null) throw new IllegalArgumentException("Collection pieces must be an object");
+                    for (var entry : pieces.entrySet()) {
+                        if (!entry.getValue().isJsonObject()) {
+                            throw new IllegalArgumentException("Invalid armor piece: " + entry.getKey());
+                        }
+                        loaded.put(entry.getKey(), GSON.fromJson(entry.getValue(), ArmorPiece.class));
+                    }
+                    if (loaded.isEmpty() && loadedColorVersion < DataVersions.COLORS) loadedColorVersion = DataVersions.COLORS;
                 }
+                collection.clear();
+                collection.putAll(loaded);
+                colorDataVersion = loadedColorVersion;
+                unsupportedDatabaseVersion = false;
+                loadFailed = false;
+                isDirty.set(version < DataVersions.DATABASE);
+                changeVersion.incrementAndGet();
+                checklistRevision.incrementAndGet();
                 SeymourAnalyzer.LOGGER.info("Loaded {} armor pieces from collection", collection.size());
+            } catch (Exception e) {
+                SeymourAnalyzer.LOGGER.error("Failed to load collection; saving is disabled until a successful reload", e);
             }
-        } catch (Exception e) {
-            SeymourAnalyzer.LOGGER.error("Failed to load collection", e);
         }
     }
 
-    public void save() {
-        save(false);
+    public boolean save() {
+        return saveSync();
     }
 
     /**
@@ -123,11 +147,11 @@ public class CollectionManager {
         }
     }
 
-    private void saveSync() {
+    private boolean saveSync() {
         synchronized (saveLock) {
-            if (unsupportedDatabaseVersion) {
-                SeymourAnalyzer.LOGGER.error("Skipping collection save because the database schema is newer than this mod supports");
-                return;
+            if (unsupportedDatabaseVersion || loadFailed) {
+                SeymourAnalyzer.LOGGER.error("Skipping collection save because loading failed or the database schema is unsupported");
+                return false;
             }
 
             isSaving.set(true);
@@ -135,13 +159,12 @@ public class CollectionManager {
             try {
                 JsonObject json = new JsonObject();
                 json.addProperty("databaseVersion", DataVersions.DATABASE);
+                json.addProperty("colorDataVersion", colorDataVersion);
                 JsonObject pieces = new JsonObject();
                 collection.forEach((uuid, piece) -> pieces.add(uuid, GSON.toJsonTree(piece)));
                 json.add("pieces", pieces);
 
-                try (FileWriter writer = new FileWriter(collectionFile)) {
-                    GSON.toJson(json, writer);
-                }
+                AtomicFiles.write(collectionFile.toPath(), writer -> GSON.toJson(json, writer));
 
                 isDirty.set(false);
                 if (changeVersion.get() != versionAtStart) {
@@ -149,8 +172,11 @@ public class CollectionManager {
                 }
                 lastSaveTime = System.currentTimeMillis();
                 SeymourAnalyzer.LOGGER.info("Saved {} armor pieces to collection", collection.size());
+                return true;
             } catch (Exception e) {
+                isDirty.set(true);
                 SeymourAnalyzer.LOGGER.error("Failed to save collection", e);
+                return false;
             } finally {
                 isSaving.set(false);
             }
@@ -196,47 +222,85 @@ public class CollectionManager {
         checkAndRegenerateCache();
     }
 
-    /**
-     * Check if collection size changed and regenerate checklist cache if needed
-     */
     private void checkAndRegenerateCache() {
-        int currentSize = collection.size();
-        if (currentSize != lastCollectionSize && currentSize > 0) {
-            // Don't regenerate during active scanning/exporting to avoid lag
-            ChestScanner scanner = SeymourAnalyzerClient.getScanner();
-            if (scanner != null && (scanner.isScanningEnabled() || scanner.isExportingEnabled())) {
-                // Don't update lastCollectionSize during scanning - this way when scanning stops,
-                // the size mismatch will trigger regeneration
-                return;
+        if (!checklistNeedsRefresh()) return;
+        ChestScanner scanner = SeymourAnalyzerClient.getScanner();
+        if (scanner != null && (scanner.isScanningEnabled() || scanner.isExportingEnabled())) return;
+        GuiScaleManager guiManager = GuiScaleManager.getInstance();
+        if (guiManager != null && guiManager.isInModGui()) return;
+        ChecklistCacheGenerator.requestGeneration();
+    }
+
+    public long getRevision() {
+        return changeVersion.get();
+    }
+
+    public long getChecklistRevision() {
+        return checklistRevision.get();
+    }
+
+    public boolean checklistNeedsRefresh() {
+        return lastChecklistRevision != checklistRevision.get();
+    }
+
+    public record Snapshot(long revision, long checklistRevision, Map<String, ArmorPiece> pieces) {
+        public String fingerprint() {
+            try {
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                digest.update((DataVersions.COLORS + ":" + DataVersions.CHECKLIST_CACHE).getBytes(StandardCharsets.UTF_8));
+                pieces.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+                    ArmorPiece piece = entry.getValue();
+                    String value = GSON.toJson(new String[]{entry.getKey(), piece.getPieceName(), piece.getHexcode(), piece.getProfileId()});
+                    digest.update(value.getBytes(StandardCharsets.UTF_8));
+                });
+                return HexFormat.of().formatHex(digest.digest());
+            } catch (java.security.NoSuchAlgorithmException e) {
+                throw new IllegalStateException(e);
             }
-
-            // Don't regenerate while in a mod GUI (e.g., database screen, checklist screen)
-            // to avoid lag while browsing
-            GuiScaleManager guiManager = GuiScaleManager.getInstance();
-            if (guiManager != null && guiManager.isInModGui()) {
-                // Don't update lastCollectionSize while in GUI - this way when GUI closes,
-                // the size mismatch will trigger regeneration
-                return;
-            }
-
-            // Calculate the difference for logging
-            int sizeDiff = currentSize - lastCollectionSize;
-            lastCollectionSize = currentSize;
-
-            // Regenerate cache in background thread to avoid lag
-            new Thread(() -> {
-                try {
-                    if (sizeDiff > 0) {
-                        SeymourAnalyzer.LOGGER.info("Collection size increased by {} (now {}), regenerating checklist cache...", sizeDiff, currentSize);
-                    } else {
-                        SeymourAnalyzer.LOGGER.info("Collection size decreased by {} (now {}), regenerating checklist cache...", -sizeDiff, currentSize);
-                    }
-                    ChecklistCacheGenerator.generateAllCaches();
-                } catch (Exception e) {
-                    SeymourAnalyzer.LOGGER.error("Failed to regenerate checklist cache", e);
-                }
-            }, "ChecklistCacheRegenerator").start();
         }
+    }
+
+    public Snapshot snapshot() {
+        synchronized (saveLock) {
+            Map<String, ArmorPiece> pieces = new HashMap<>();
+            collection.forEach((uuid, piece) -> pieces.put(uuid, piece.copy()));
+            return new Snapshot(changeVersion.get(), checklistRevision.get(), Map.copyOf(pieces));
+        }
+    }
+
+    public boolean publishChecklist(Snapshot snapshot, BooleanSupplier publication) {
+        synchronized (saveLock) {
+            if (snapshot.checklistRevision() != checklistRevision.get()) return false;
+            if (!publication.getAsBoolean()) return false;
+            lastChecklistRevision = snapshot.checklistRevision();
+            return true;
+        }
+    }
+
+    public long applyBatch(Snapshot snapshot) {
+        synchronized (saveLock) {
+            if (snapshot.revision() != changeVersion.get()) {
+                throw new IllegalStateException("Collection changed during rebuild; please retry");
+            }
+            boolean matchingChanged = snapshot.pieces().entrySet().stream().anyMatch(entry -> {
+                ArmorPiece current = collection.get(entry.getKey());
+                ArmorPiece updated = entry.getValue();
+                return current == null || !java.util.Objects.equals(current.getPieceName(), updated.getPieceName())
+                    || !java.util.Objects.equals(current.getHexcode(), updated.getHexcode())
+                    || !java.util.Objects.equals(current.getProfileId(), updated.getProfileId());
+            });
+            snapshot.pieces().forEach((uuid, piece) -> collection.put(uuid, piece));
+            if (matchingChanged) checklistRevision.incrementAndGet();
+            markDirty();
+            invalidateDerivedViews();
+            return changeVersion.get();
+        }
+    }
+
+    private void invalidateDerivedViews() {
+        ItemSlotHighlighter.invalidateCachedItems();
+        HexTooltipRenderer.getInstance().clearDbCache();
+        schnerry.seymouranalyzer.render.InfoBoxRenderer.forceCloseHoveredDataCache();
     }
 
     /**
@@ -250,24 +314,57 @@ public class CollectionManager {
         }
     }
 
+    public boolean needsColorDataRebuild() {
+        return !loadFailed && !unsupportedDatabaseVersion && !collection.isEmpty() && colorDataVersion < DataVersions.COLORS;
+    }
+
+    public boolean completeColorDataRebuild() {
+        return completeColorDataRebuild(changeVersion.get());
+    }
+
+    public boolean completeColorDataRebuild(long expectedRevision) {
+        synchronized (saveLock) {
+            if (expectedRevision != changeVersion.get()) return false;
+            if (loadFailed || unsupportedDatabaseVersion || colorDataVersion > DataVersions.COLORS) return false;
+            int previousVersion = colorDataVersion;
+            colorDataVersion = DataVersions.COLORS;
+            markDirty();
+            if (saveSync()) {
+                return true;
+            }
+            colorDataVersion = previousVersion;
+            markDirty();
+            return false;
+        }
+    }
+
     public void addPiece(ArmorPiece piece) {
-        if (piece.getUuid() == null) {
-            piece.setUuid(UUID.randomUUID().toString());
+        addPiece(piece, SkyBlockProfileTracker.getActiveProfileId().orElse(null));
+    }
+
+    public void addPiece(ArmorPiece piece, String observedProfileId) {
+        synchronized (saveLock) {
+            if (piece.getUuid() == null) {
+                piece.setUuid(UUID.randomUUID().toString());
+            }
+            // An unknown observation must not inherit a profile detected later.
+            if (piece.isProfileUnassigned() && observedProfileId != null && !observedProfileId.isBlank()) {
+                piece.setProfileId(observedProfileId);
+            }
+            collection.put(piece.getUuid(), piece);
+            checklistRevision.incrementAndGet();
+            invalidateDerivedViews();
+            markDirty(); // Don't save immediately!
         }
-        if (piece.getProfileId() == null || piece.getProfileId().isBlank()) {
-            SkyBlockProfileTracker.getActiveProfileId().ifPresent(piece::setProfileId);
-        }
-        collection.put(piece.getUuid(), piece);
-        HexTooltipRenderer.getInstance().clearDbCache();
-        schnerry.seymouranalyzer.render.InfoBoxRenderer.invalidateOwnedDeltaCache();
-        markDirty(); // Don't save immediately!
     }
 
     public void removePiece(String uuid) {
-        collection.remove(uuid);
-        HexTooltipRenderer.getInstance().clearDbCache();
-        schnerry.seymouranalyzer.render.InfoBoxRenderer.invalidateOwnedDeltaCache();
-        markDirty(); // Don't save immediately!
+        synchronized (saveLock) {
+            if (collection.remove(uuid) == null) return;
+            checklistRevision.incrementAndGet();
+            invalidateDerivedViews();
+            markDirty(); // Don't save immediately!
+        }
     }
 
     @SuppressWarnings("unused") // Public API method
@@ -279,30 +376,46 @@ public class CollectionManager {
         return collection.containsKey(uuid);
     }
 
-    /**
-     * Update only the chest location of an already-known piece.
-     * No-ops if the piece is unknown or the location hasn't changed.
-     * Returns true if an update was actually written.
-     */
     public boolean updatePieceLocation(String uuid, ArmorPiece.ChestLocation newLocation) {
-        if (uuid == null || newLocation == null) return false;
-        ArmorPiece piece = collection.get(uuid);
-        if (piece == null) return false;
-        ArmorPiece.ChestLocation cur = piece.getChestLocation();
-        if (cur != null && cur.x == newLocation.x && cur.y == newLocation.y && cur.z == newLocation.z) {
-            return false; // already up to date
+        return updatePieceLocation(uuid, newLocation, null);
+    }
+
+    public boolean updatePieceLocation(String uuid, ArmorPiece.ChestLocation newLocation, String observedProfileId) {
+        synchronized (saveLock) {
+            if (uuid == null || newLocation == null) return false;
+            ArmorPiece piece = collection.get(uuid);
+            if (piece == null) return false;
+
+            boolean changed = false;
+            if (piece.isProfileUnassigned()
+                    && observedProfileId != null && !observedProfileId.isBlank()) {
+                piece.setProfileId(observedProfileId);
+                checklistRevision.incrementAndGet();
+                changed = true;
+            }
+
+            ArmorPiece.ChestLocation cur = piece.getChestLocation();
+            if (cur == null || cur.x != newLocation.x || cur.y != newLocation.y || cur.z != newLocation.z) {
+                piece.setChestLocation(newLocation);
+                changed = true;
+            }
+            if (changed) {
+                markDirty();
+                HexTooltipRenderer.getInstance().clearDbCache();
+                schnerry.seymouranalyzer.render.InfoBoxRenderer.invalidateOwnedDeltaCache();
+            }
+            return changed;
         }
-        piece.setChestLocation(newLocation);
-        markDirty();
-        return true;
     }
 
     public void clear() {
-        collection.clear();
-        HexTooltipRenderer.getInstance().clearDbCache();
-        schnerry.seymouranalyzer.render.InfoBoxRenderer.invalidateOwnedDeltaCache();
-        markDirty();
-        forceSync(); // Clear is important, save immediately
+        synchronized (saveLock) {
+            collection.clear();
+            checklistRevision.incrementAndGet();
+            invalidateDerivedViews();
+            markDirty();
+            forceSync(); // Clear is important, save immediately
+        }
     }
 
     public int size() {

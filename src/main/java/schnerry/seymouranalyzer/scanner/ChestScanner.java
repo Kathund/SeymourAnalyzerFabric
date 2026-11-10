@@ -5,17 +5,14 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.world.entity.decoration.ItemFrame;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
-import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
-import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.ShulkerBoxBlock;
 import schnerry.seymouranalyzer.SeymourAnalyzer;
 import schnerry.seymouranalyzer.analyzer.ColorAnalyzer;
 import schnerry.seymouranalyzer.analyzer.PatternDetector;
@@ -42,7 +39,6 @@ public class ChestScanner {
     private long lastChestOpenTime = 0;
     private long lastLocationUpdateTime = 0;
     private long lastItemFrameScanTime = 0;
-    private AbstractContainerScreen<?> trackedChestScreen = null;
     private static final long SCAN_DELAY_MS = 250;
     private static final long LOCATION_UPDATE_INTERVAL_MS = 250;
     private static final long ITEM_FRAME_SCAN_INTERVAL_MS = 5000;
@@ -183,41 +179,23 @@ public class ChestScanner {
     public void tick(Minecraft client) {
         long now = System.currentTimeMillis();
 
-        // ── Location update: ALWAYS active, no scan-mode guard ───────────────
-        // Keeps chest coordinates up to date whenever the player opens any container.
-        // Two independent guards prevent false updates:
-        //   1. Title blacklist  – catches known non-chest screens (trade, auctions) even if
-        //                         the player happens to be looking at a block while they're open.
-        //   2. Storage-block check – hitResult must point at a real chest/barrel/shulker,
-        //                            which reliably excludes NPC shops, trade menus, etc.
-        if (client.gui.screen() instanceof AbstractContainerScreen<?> screen) {
-            String title = screen.getTitle().getString();
-            boolean isKnownNonChestScreen = title.contains("Auctions")
-                || title.contains("Showcase")
-                || title.startsWith("Trading with ")
-                || TradeScanner.isHypixelTradeTitle(title);
-            if (!isKnownNonChestScreen && trackedChestScreen != screen) {
-                trackedChestScreen = screen;
-                BlockPos storagePos = ChestSpaceTracker.getInstance().consumePendingStorageInteraction();
-                if (storagePos != null) {
-                    ChestSpaceTracker.getInstance().onChestOpen(screen, storagePos);
-                }
-                if (now - lastLocationUpdateTime >= LOCATION_UPDATE_INTERVAL_MS) {
-                    lastLocationUpdateTime = now;
-                    updateKnownPieceLocations(screen, client);
-                }
-            } else if (!isKnownNonChestScreen && trackedChestScreen == screen) {
-                ChestSpaceTracker.getInstance().updateCurrentChestContents(screen);
+        AbstractContainerScreen<?> container = client.gui.screen() instanceof AbstractContainerScreen<?> screen ? screen : null;
+        ChestSpaceTracker tracker = ChestSpaceTracker.getInstance();
+        boolean allowed = container != null && !isExcludedContainerTitle(container.getTitle().getString());
+        boolean changed = tracker.updateOpenContainer(container, allowed, now);
+        if (allowed) {
+            if (changed) tracker.onChestOpen(container);
+            else tracker.updateCurrentChestContents(container);
+            if (shouldUpdateLocations(changed, now)) {
+                updateKnownPieceLocations(container);
             }
-        } else {
-            ChestSpaceTracker.getInstance().clearCurrentOpenChest();
-            trackedChestScreen = null;
         }
 
         if (!scanningEnabled && !exportingEnabled) return;
 
         // ── Scan / export ─────────────────────────────────────────────────────
-        if (client.gui.screen() instanceof AbstractContainerScreen<?> screen) {
+        if (allowed) {
+            AbstractContainerScreen<?> screen = container;
             // New chest opened (different screen object) – flush the previous batch first
             if (pendingBatchScreen != null && pendingBatchScreen != screen) {
                 flushChestBatch(client);
@@ -230,7 +208,6 @@ public class ChestScanner {
             }
         } else {
             // Screen closed or changed to non-container – flush any pending batch and clear current chest highlight
-            ChestSpaceTracker.getInstance().clearCurrentOpenChest();
             if (pendingBatchScreen != null) {
                 flushChestBatch(client);
                 pendingBatchScreen = null;
@@ -245,36 +222,37 @@ public class ChestScanner {
     }
 
     /**
-     * Silently update the stored chest location of every known DB piece visible in
+     * Silently update the location and missing profile of every known DB piece visible in
      * the container portion of the current screen (player-inventory slots excluded).
      * Runs regardless of scanningEnabled – just opening a chest is enough.
      */
-    private void updateKnownPieceLocations(AbstractContainerScreen<?> screen, Minecraft client) {
+    private void updateKnownPieceLocations(AbstractContainerScreen<?> screen) {
         try {
-            if (screen.getMenu() == null) return;
+            if (screen.getMenu() == null || isExcludedContainerTitle(screen.getTitle().getString())) return;
 
-            ArmorPiece.ChestLocation chestLoc = getChestLocationFromLooking(client);
-            if (chestLoc == null) return;
-
-            List<Slot> slots = screen.getMenu().slots;
-            // Only look at container slots, not the player-inventory tail (last 36 slots)
-            int containerSlots = Math.max(0, slots.size() - 36);
-
-            for (int i = 0; i < containerSlots; i++) {
-                ItemStack stack = slots.get(i).getItem();
-                if (stack.isEmpty()) continue;
-
-                String itemName = stack.getHoverName().getString();
-                if (!isSeymourArmor(itemName)) continue;
-
-                String uuid = ItemStackUtils.getOrCreateItemUUID(stack);
-                if (uuid == null) continue;
-
-                // updatePieceLocation is a no-op if UUID not in DB or location unchanged
-                CollectionManager.getInstance().updatePieceLocation(uuid, chestLoc);
-            }
+            updateKnownPieceLocations(screen.getMenu().slots,
+                ChestSpaceTracker.getInstance().getCurrentOpenChestPos(screen),
+                SkyBlockProfileTracker.getActiveProfileId().orElse(null), CollectionManager.getInstance());
         } catch (Exception e) {
-            // Best-effort – never crash the tick
+            // Best-effort: a transient menu update must not crash the client tick.
+        }
+    }
+
+    static void updateKnownPieceLocations(List<Slot> slots, BlockPos storagePos,
+                                         String observedProfileId, CollectionManager collection) {
+        if (storagePos == null) return;
+        for (Slot slot : slots) {
+            if (slot.container instanceof Inventory) continue;
+            ItemStack stack = slot.getItem();
+            if (stack.isEmpty()) continue;
+
+            String itemName = stack.getHoverName().getString();
+            if (!isSeymourArmor(itemName)) continue;
+
+            String uuid = ItemStackUtils.getOrCreateItemUUID(stack);
+            if (uuid == null) continue;
+
+            collection.updatePieceLocation(uuid, getSlotLocation(slot, storagePos), observedProfileId);
         }
     }
 
@@ -283,30 +261,14 @@ public class ChestScanner {
      * NOTE: no longer sends chat messages directly; accumulates into pendingBatchUuids.
      */
     private void scanChestContents(AbstractContainerScreen<?> screen, Minecraft client) {
-        if (!scanningEnabled && !exportingEnabled) {
-            // Still track the exact chest currently open, even if scanning is off.
-            try {
-                if (screen.getMenu() == null) return;
-                String title = screen.getTitle().getString();
-                if (title.contains("Auctions") || title.contains("Showcase")) return;
-
-                ArmorPiece.ChestLocation chestLoc = getChestLocationFromLooking(client);
-                if (chestLoc != null && client.player != null) {
-                    BlockPos chestPos = new BlockPos(chestLoc.x, chestLoc.y, chestLoc.z);
-                    ChestSpaceTracker.getInstance().onChestOpen(screen, chestPos);
-                }
-            } catch (Exception e) {
-                SeymourAnalyzer.LOGGER.error("Error tracking chest space", e);
-            }
-            return;
-        }
+        if (!scanningEnabled && !exportingEnabled) return;
 
         try {
             if (screen.getMenu() == null) return;
             String title = screen.getTitle().getString();
-            if (title.contains("Auctions") || title.contains("Showcase")) return;
+            if (isExcludedContainerTitle(title)) return;
 
-            ArmorPiece.ChestLocation chestLoc = getChestLocationFromLooking(client);
+            BlockPos storagePos = ChestSpaceTracker.getInstance().getCurrentOpenChestPos(screen);
             List<Slot> slots = screen.getMenu().slots;
 
             for (Slot slot : slots) {
@@ -331,33 +293,8 @@ public class ChestScanner {
                 ColorAnalyzer.AnalysisResult analysis = ColorAnalyzer.getInstance().analyzeArmorColor(itemHex, itemName);
                 if (analysis == null) continue;
 
-                ColorAnalyzer.ColorMatch best = analysis.bestMatch();
-                int itemRgb = Integer.parseInt(itemHex, 16);
-                int targetRgb = Integer.parseInt(best.targetHex(), 16);
-                int absoluteDist = Math.abs(((itemRgb >> 16) & 0xFF) - ((targetRgb >> 16) & 0xFF)) +
-                                  Math.abs(((itemRgb >> 8) & 0xFF) - ((targetRgb >> 8) & 0xFF)) +
-                                  Math.abs((itemRgb & 0xFF) - (targetRgb & 0xFF));
-
                 String wordMatch = PatternDetector.getInstance().detectWordMatch(itemHex);
                 String specialPattern = PatternDetector.getInstance().detectPattern(itemHex);
-
-                // Store top 3 matches
-                List<ArmorPiece.ColorMatch> top3Matches = new ArrayList<>();
-                for (int m = 0; m < 3 && m < analysis.top3Matches().size(); m++) {
-                    ColorAnalyzer.ColorMatch match = analysis.top3Matches().get(m);
-                    int matchRgb = Integer.parseInt(match.targetHex(), 16);
-                    int matchAbsoluteDist = Math.abs(((itemRgb >> 16) & 0xFF) - ((matchRgb >> 16) & 0xFF)) +
-                                           Math.abs(((itemRgb >> 8) & 0xFF) - ((matchRgb >> 8) & 0xFF)) +
-                                           Math.abs((itemRgb & 0xFF) - (matchRgb & 0xFF));
-
-                    top3Matches.add(new ArmorPiece.ColorMatch(
-                        match.name(),
-                        match.targetHex(),
-                        match.deltaE(),
-                        matchAbsoluteDist,
-                        match.tier()
-                    ));
-                }
 
                 // Create armor piece
                 ArmorPiece piece = new ArmorPiece();
@@ -365,16 +302,9 @@ public class ChestScanner {
                 piece.setUuid(uuid);
                 piece.setHexcode(itemHex);
                 piece.setSpecialPattern(specialPattern);
-                piece.setBestMatch(new ArmorPiece.BestMatch(
-                    best.name(),
-                    best.targetHex(),
-                    best.deltaE(),
-                    absoluteDist,
-                    analysis.tier()
-                ));
-                piece.setAllMatches(top3Matches);
+                piece.applyAnalysis(analysis);
                 piece.setWordMatch(wordMatch);
-                piece.setChestLocation(chestLoc);
+                piece.setChestLocation(getSlotLocation(slot, storagePos));
                 piece.setTimestamp(System.currentTimeMillis());
 
                 if (!exportingEnabled) {
@@ -460,33 +390,8 @@ public class ChestScanner {
                 ColorAnalyzer.AnalysisResult analysis = ColorAnalyzer.getInstance().analyzeArmorColor(itemHex, itemName);
                 if (analysis == null) continue;
 
-                ColorAnalyzer.ColorMatch best = analysis.bestMatch();
-                int itemRgb = Integer.parseInt(itemHex, 16);
-                int targetRgb = Integer.parseInt(best.targetHex(), 16);
-                int absoluteDist = Math.abs(((itemRgb >> 16) & 0xFF) - ((targetRgb >> 16) & 0xFF)) +
-                                  Math.abs(((itemRgb >> 8) & 0xFF) - ((targetRgb >> 8) & 0xFF)) +
-                                  Math.abs((itemRgb & 0xFF) - (targetRgb & 0xFF));
-
                 String wordMatch = PatternDetector.getInstance().detectWordMatch(itemHex);
                 String specialPattern = PatternDetector.getInstance().detectPattern(itemHex);
-
-                // Store top 3 matches
-                List<ArmorPiece.ColorMatch> top3Matches = new ArrayList<>();
-                for (int m = 0; m < 3 && m < analysis.top3Matches().size(); m++) {
-                    ColorAnalyzer.ColorMatch match = analysis.top3Matches().get(m);
-                    int matchRgb = Integer.parseInt(match.targetHex(), 16);
-                    int matchAbsoluteDist = Math.abs(((itemRgb >> 16) & 0xFF) - ((matchRgb >> 16) & 0xFF)) +
-                                           Math.abs(((itemRgb >> 8) & 0xFF) - ((matchRgb >> 8) & 0xFF)) +
-                                           Math.abs((itemRgb & 0xFF) - (matchRgb & 0xFF));
-
-                    top3Matches.add(new ArmorPiece.ColorMatch(
-                        match.name(),
-                        match.targetHex(),
-                        match.deltaE(),
-                        matchAbsoluteDist,
-                        match.tier()
-                    ));
-                }
 
                 // Create armor piece
                 ArmorPiece piece = new ArmorPiece();
@@ -494,14 +399,7 @@ public class ChestScanner {
                 piece.setUuid(uuid);
                 piece.setHexcode(itemHex);
                 piece.setSpecialPattern(specialPattern);
-                piece.setBestMatch(new ArmorPiece.BestMatch(
-                    best.name(),
-                    best.targetHex(),
-                    best.deltaE(),
-                    absoluteDist,
-                    analysis.tier()
-                ));
-                piece.setAllMatches(top3Matches);
+                piece.applyAnalysis(analysis);
                 piece.setWordMatch(wordMatch);
                 piece.setChestLocation(chestLoc);
                 piece.setTimestamp(System.currentTimeMillis());
@@ -557,45 +455,29 @@ public class ChestScanner {
         }
     }
 
-    /**
-     * Returns true if the player's crosshair is currently pointing at a physical
-     * storage block (chest, trapped chest, barrel, or any shulker box).
-     * <p>
-     * This is used to guard location updates so that only genuine chest opens
-     * trigger a coordinate update. Trade menus, NPC shops, and auction houses are
-     * opened by interacting with entities, not blocks, so hitResult will never be
-     * a storage block when those screens are open.
-     */
-    private boolean isPlayerLookingAtStorageBlock(Minecraft client) {
-        if (client.player == null || client.level == null) return false;
-        HitResult hit = client.hitResult;
-        if (hit == null || hit.getType() != HitResult.Type.BLOCK) return false;
-        BlockPos pos = ((BlockHitResult) hit).getBlockPos();
-        net.minecraft.world.level.block.Block block = client.level.getBlockState(pos).getBlock();
-        return block == Blocks.CHEST
-            || block == Blocks.TRAPPED_CHEST
-            || block == Blocks.BARREL
-            || block == Blocks.HOPPER
-            || block == Blocks.DROPPER
-            || block == Blocks.DISPENSER
-            || block instanceof ShulkerBoxBlock;
+    static boolean isExcludedContainerTitle(String title) {
+        String cleanTitle = StringUtility.removeFormatting(title).trim();
+        return cleanTitle.contains("Auctions") || cleanTitle.contains("Showcase")
+            || TradeScanner.isHypixelTradeTitle(cleanTitle);
     }
 
-    /**
-     * Get chest location from player's crosshair.
-     * If the GUI is already open and the crosshair no longer points at a block,
-     * fall back to the nearest real storage block around the player.
-     */
-    private ArmorPiece.ChestLocation getChestLocationFromLooking(Minecraft client) {
-        if (client.player == null) return null;
+    static ArmorPiece.ChestLocation getSlotLocation(Slot slot, BlockPos storagePos) {
+        if (storagePos == null || slot.container instanceof Inventory) return null;
+        return new ArmorPiece.ChestLocation(storagePos.getX(), storagePos.getY(), storagePos.getZ());
+    }
 
-        HitResult hit = client.hitResult;
-        if (hit != null && hit.getType() == HitResult.Type.BLOCK) {
-            BlockPos pos = ((BlockHitResult) hit).getBlockPos();
-            return new ArmorPiece.ChestLocation(pos.getX(), pos.getY(), pos.getZ());
-        }
+    boolean shouldUpdateLocations(boolean screenChanged, long now) {
+        if (!screenChanged && now - lastLocationUpdateTime < LOCATION_UPDATE_INTERVAL_MS) return false;
+        lastLocationUpdateTime = now;
+        return true;
+    }
 
-        return null;
+    public void resetContainerTracking() {
+        ChestSpaceTracker.getInstance().reset();
+        lastLocationUpdateTime = 0;
+        lastChestOpenTime = 0;
+        pendingBatchScreen = null;
+        pendingBatchUuids.clear();
     }
 
     /**

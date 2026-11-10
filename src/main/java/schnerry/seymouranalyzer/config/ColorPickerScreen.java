@@ -8,6 +8,8 @@ import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
 import schnerry.seymouranalyzer.gui.ModScreen;
 
+import java.util.function.IntConsumer;
+
 /**
  * HSV color picker screen with alpha support and manual hex input.
  * Opens as a sub-screen from PriorityEditorScreen when clicking a color swatch.
@@ -26,6 +28,7 @@ public class ColorPickerScreen extends ModScreen {
 
     // ── State ────────────────────────────────────────────────────────────────
     private final MatchPriority priority;
+    private final IntConsumer onSave;
     /** 0..1 */
     private float hue, saturation, value;
     /** 0..255 */
@@ -41,11 +44,17 @@ public class ColorPickerScreen extends ModScreen {
     private boolean updatingHexFromState = false;
 
     public ColorPickerScreen(Screen parent, MatchPriority priority) {
+        this(parent, priority, ClothConfig.getInstance().getHighlightColor(priority), color -> {
+            ClothConfig.getInstance().setHighlightColor(priority, color);
+            ClothConfig.getInstance().save();
+        });
+    }
+
+    ColorPickerScreen(Screen parent, MatchPriority priority, int argb, IntConsumer onSave) {
         super(Component.literal("Pick Color"), parent);
         this.priority = priority;
+        this.onSave = onSave;
 
-        // Initialise state from current saved color
-        int argb = ClothConfig.getInstance().getHighlightColor(priority);
         this.alpha = (argb >>> 24) & 0xFF;
         int r = (argb >> 16) & 0xFF;
         int g = (argb >>  8) & 0xFF;
@@ -91,8 +100,7 @@ public class ColorPickerScreen extends ModScreen {
 
         // Done
         this.addRenderableWidget(Button.builder(Component.literal("Done"), btn -> {
-            ClothConfig.getInstance().setHighlightColor(priority, currentArgb());
-            ClothConfig.getInstance().save();
+            onSave.accept(currentArgb());
             this.onClose();
         }).bounds(sqX(), buttonY, btnW, 18).build());
 

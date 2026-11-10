@@ -3,6 +3,8 @@ package schnerry.seymouranalyzer.config;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParseException;
 import lombok.Getter;
 import lombok.Setter;
 import net.fabricmc.loader.api.FabricLoader;
@@ -10,10 +12,12 @@ import schnerry.seymouranalyzer.SeymourAnalyzer;
 import schnerry.seymouranalyzer.gui.ArmorChecklistScreen;
 import schnerry.seymouranalyzer.gui.DatabaseScreen;
 import schnerry.seymouranalyzer.render.ItemSlotHighlighter;
+import schnerry.seymouranalyzer.util.AtomicFiles;
 
 import java.io.File;
-import java.io.FileReader;
-import java.io.FileWriter;
+import java.io.IOException;
+import java.io.Reader;
+import java.nio.file.Files;
 import java.util.*;
 
 /**
@@ -27,6 +31,27 @@ public class ClothConfig {
     private final File configDir;
     private final File configFile;
     private final File dataFile;
+    private boolean configWritable;
+    private boolean dataWritable;
+    private HighlightState highlightState;
+
+    private record HighlightState(List<Boolean> options, List<MatchPriority> priorities,
+                                  Map<String, Integer> colors, Map<String, String> customColors,
+                                  Map<String, String> words) {
+    }
+
+    private void invalidateChangedHighlights() {
+        HighlightState current = new HighlightState(
+            List.of(highlightsEnabled, wordsEnabled, patternsEnabled, dupesEnabled,
+                fadeDyesEnabled, customColorsEnabled, showHighFades, showHighCustoms,
+                showHighFakes, threePieceSetsEnabled, pieceSpecificEnabled),
+            List.copyOf(matchPriorities), Map.copyOf(highlightColors),
+            Map.copyOf(customColors), Map.copyOf(wordList));
+        if (!current.equals(highlightState)) {
+            highlightState = current;
+            ItemSlotHighlighter.invalidateCachedItems();
+        }
+    }
 
     // Toggle settings - Analysis Features
     @Setter
@@ -75,6 +100,9 @@ public class ClothConfig {
     @Getter
     @Setter
     private boolean coloredHexText = true;
+    @Getter
+    @Setter
+    private boolean hideLeadingTooltipZeros = false;
     @Getter
     @Setter
     private boolean dbCompareEnabled = true;
@@ -136,7 +164,12 @@ public class ClothConfig {
     private Map<String, String> customProfileNames = new HashMap<>();
 
     private ClothConfig() {
-        configDir = new File(FabricLoader.getInstance().getConfigDir().toFile(), "seymouranalyzer");
+        this(new File(FabricLoader.getInstance().getConfigDir().toFile(), "seymouranalyzer"));
+        syncGuiSettings();
+    }
+
+    ClothConfig(File directory) {
+        configDir = directory;
         configFile = new File(configDir, "config.json");
         dataFile = new File(configDir, "data.json");
 
@@ -155,12 +188,11 @@ public class ClothConfig {
     }
 
     public void load() {
+        configWritable = false;
         try {
-            if (configFile.exists()) {
-                JsonObject json;
-                try (FileReader reader = new FileReader(configFile)) {
-                    json = GSON.fromJson(reader, JsonObject.class);
-                }
+            if (!Files.notExists(configFile.toPath())) {
+                JsonObject json = readObject(configFile);
+                validateSettings(json);
 
                 if (json.has("infoBoxEnabled")) infoBoxEnabled = json.get("infoBoxEnabled").getAsBoolean();
                 if (json.has("highlightsEnabled")) highlightsEnabled = json.get("highlightsEnabled").getAsBoolean();
@@ -178,6 +210,7 @@ public class ClothConfig {
                 if (json.has("scanOnlyOwnIsland")) scanOnlyOwnIsland = json.get("scanOnlyOwnIsland").getAsBoolean();
                 if (json.has("seymourOnlyHex")) seymourOnlyHex = json.get("seymourOnlyHex").getAsBoolean();
                 if (json.has("coloredHexText")) coloredHexText = json.get("coloredHexText").getAsBoolean();
+                if (json.has("hideLeadingTooltipZeros")) hideLeadingTooltipZeros = json.get("hideLeadingTooltipZeros").getAsBoolean();
                 if (json.has("dbCompareEnabled")) dbCompareEnabled = json.get("dbCompareEnabled").getAsBoolean();
                 if (json.has("dbCompareCurrentProfileOnly")) dbCompareCurrentProfileOnly = json.get("dbCompareCurrentProfileOnly").getAsBoolean();
                 if (json.has("dbCompareMode")) dbCompareMode = parseDbCompareMode(json.get("dbCompareMode").getAsString());
@@ -207,65 +240,115 @@ public class ClothConfig {
 
                 if (json.has("highlightColors")) {
                     json.getAsJsonObject("highlightColors").entrySet().forEach(entry -> {
-                        try {
-                            long val = Long.parseLong(entry.getValue().getAsString(), 16);
-                            highlightColors.put(entry.getKey(), (int) val);
-                        } catch (NumberFormatException ignored) {}
+                        long val = Long.parseLong(entry.getValue().getAsString(), 16);
+                        highlightColors.put(entry.getKey(), (int) val);
                     });
                 }
 
                 SeymourAnalyzer.LOGGER.info("Loaded config from file");
             }
+            configWritable = true;
         } catch (Exception e) {
-            SeymourAnalyzer.LOGGER.error("Failed to load config", e);
+            SeymourAnalyzer.LOGGER.error("Failed to load config; saving config.json is blocked until a successful reload", e);
         }
 
-        // Sync autoPinGui to GUI screens after loading
+        if (this == INSTANCE) syncGuiSettings();
+
+        dataWritable = false;
+        try {
+            if (!Files.notExists(dataFile.toPath())) {
+                JsonObject json = readObject(dataFile);
+                Map<String, String> loadedColors = readStringMap(json, "customColors", customColors);
+                Map<String, String> loadedWords = readStringMap(json, "wordList", wordList);
+                Map<String, String> loadedProfiles = readStringMap(json, "profiles", profiles);
+                Map<String, String> loadedNames = readStringMap(json, "customProfileNames", customProfileNames);
+                customColors = loadedColors;
+                wordList = loadedWords;
+                profiles = loadedProfiles;
+                customProfileNames = loadedNames;
+            }
+            dataWritable = true;
+        } catch (Exception e) {
+            SeymourAnalyzer.LOGGER.error("Failed to load data; saving data.json is blocked until a successful reload", e);
+        }
+        invalidateChangedHighlights();
+    }
+
+    private void syncGuiSettings() {
         DatabaseScreen.setRememberPosition(autoPinGui);
         ArmorChecklistScreen.setRememberPage(autoPinGui);
+    }
 
-        // Load custom data
-        try {
-            if (dataFile.exists()) {
-                JsonObject json;
-                try (FileReader reader = new FileReader(dataFile)) {
-                    json = GSON.fromJson(reader, JsonObject.class);
-                }
-
-                if (json.has("customColors")) {
-                    JsonObject colors = json.getAsJsonObject("customColors");
-                    colors.entrySet().forEach(entry -> {
-                        customColors.put(entry.getKey(), entry.getValue().getAsString());
-                    });
-                }
-
-                if (json.has("wordList")) {
-                    JsonObject words = json.getAsJsonObject("wordList");
-                    words.entrySet().forEach(entry -> {
-                        wordList.put(entry.getKey(), entry.getValue().getAsString());
-                    });
-                }
-
-                if (json.has("profiles")) {
-                    JsonObject storedProfiles = json.getAsJsonObject("profiles");
-                    storedProfiles.entrySet().forEach(entry -> {
-                        profiles.put(entry.getKey(), entry.getValue().getAsString());
-                    });
-                }
-
-                if (json.has("customProfileNames")) {
-                    JsonObject storedNames = json.getAsJsonObject("customProfileNames");
-                    storedNames.entrySet().forEach(entry -> {
-                        customProfileNames.put(entry.getKey(), entry.getValue().getAsString());
-                    });
-                }
-            }
-        } catch (Exception e) {
-            SeymourAnalyzer.LOGGER.error("Failed to load data", e);
+    private static JsonObject readObject(File file) throws IOException {
+        try (Reader reader = Files.newBufferedReader(file.toPath())) {
+            JsonObject json = GSON.fromJson(reader, JsonObject.class);
+            if (json == null) throw new JsonParseException("Expected a JSON object in " + file.getName());
+            return json;
         }
     }
 
-    public void save() {
+    private static Map<String, String> readStringMap(JsonObject json, String name, Map<String, String> current) {
+        Map<String, String> loaded = new HashMap<>(current);
+        if (json.has(name)) {
+            for (var entry : json.getAsJsonObject(name).entrySet()) {
+                requireString(entry.getValue());
+                loaded.put(entry.getKey(), entry.getValue().getAsString());
+            }
+        }
+        return loaded;
+    }
+
+    private static void requireString(JsonElement value) {
+        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+            throw new JsonParseException("Expected a string");
+        }
+    }
+
+    private static void validateSettings(JsonObject json) {
+        for (String name : List.of(
+            "infoBoxEnabled", "highlightsEnabled", "fadeDyesEnabled", "threePieceSetsEnabled",
+            "pieceSpecificEnabled", "wordsEnabled", "patternsEnabled", "customColorsEnabled",
+            "dupesEnabled", "showHighFades", "showHighCustoms", "showHighFakes", "itemFramesEnabled",
+            "scanOnlyOwnIsland", "seymourOnlyHex", "coloredHexText", "hideLeadingTooltipZeros",
+            "dbCompareEnabled", "dbCompareCurrentProfileOnly", "autoRollOnVisitor", "autoPinGui",
+            "bestSetsUnderDeltaTwoOnly")) {
+            if (json.has(name) && (!json.get(name).isJsonPrimitive()
+                || !json.getAsJsonPrimitive(name).isBoolean())) {
+                throw new JsonParseException("Expected a boolean for " + name);
+            }
+        }
+        for (String name : List.of("infoBoxX", "infoBoxY", "infoBoxScale")) {
+            if (!json.has(name)) continue;
+            JsonElement value = json.get(name);
+            if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
+                throw new JsonParseException("Expected a number for " + name);
+            }
+            if (name.equals("infoBoxScale")) {
+                if (!Float.isFinite(value.getAsFloat())) throw new JsonParseException("Invalid info box scale");
+            } else {
+                value.getAsBigDecimal().intValueExact();
+            }
+        }
+        if (json.has("dbCompareMode")) requireString(json.get("dbCompareMode"));
+        if (json.has("matchPriorities")) {
+            for (JsonElement value : json.getAsJsonArray("matchPriorities")) requireString(value);
+        }
+        if (json.has("highlightColors")) {
+            for (var entry : json.getAsJsonObject("highlightColors").entrySet()) {
+                requireString(entry.getValue());
+                if (!entry.getValue().getAsString().matches("[0-9a-fA-F]{1,8}")) {
+                    throw new JsonParseException("Invalid highlight color for " + entry.getKey());
+                }
+            }
+        }
+    }
+
+    public boolean save() {
+        invalidateChangedHighlights();
+        if (!configWritable) {
+            SeymourAnalyzer.LOGGER.error("Not saving config.json after a failed load; reload a valid file first");
+            return false;
+        }
         try {
             JsonObject json = new JsonObject();
             json.addProperty("infoBoxEnabled", infoBoxEnabled);
@@ -284,6 +367,7 @@ public class ClothConfig {
             json.addProperty("scanOnlyOwnIsland", scanOnlyOwnIsland);
             json.addProperty("seymourOnlyHex", seymourOnlyHex);
             json.addProperty("coloredHexText", coloredHexText);
+            json.addProperty("hideLeadingTooltipZeros", hideLeadingTooltipZeros);
             json.addProperty("dbCompareEnabled", dbCompareEnabled);
             json.addProperty("dbCompareCurrentProfileOnly", dbCompareCurrentProfileOnly);
             json.addProperty("dbCompareMode", dbCompareMode.name().toLowerCase(Locale.ROOT));
@@ -303,17 +387,22 @@ public class ClothConfig {
             highlightColors.forEach((k, v) -> hColors.addProperty(k, String.format("%08X", v)));
             json.add("highlightColors", hColors);
 
-            try (FileWriter writer = new FileWriter(configFile)) {
-                GSON.toJson(json, writer);
-            }
+            AtomicFiles.write(configFile.toPath(), writer -> GSON.toJson(json, writer));
 
             SeymourAnalyzer.LOGGER.info("Saved config to file");
+            return true;
         } catch (Exception e) {
             SeymourAnalyzer.LOGGER.error("Failed to save config", e);
+            return false;
         }
     }
 
-    public void saveData() {
+    public boolean saveData() {
+        invalidateChangedHighlights();
+        if (!dataWritable) {
+            SeymourAnalyzer.LOGGER.error("Not saving data.json after a failed load; reload a valid file first");
+            return false;
+        }
         try {
             JsonObject json = new JsonObject();
 
@@ -333,11 +422,11 @@ public class ClothConfig {
             customProfileNames.forEach(storedNames::addProperty);
             json.add("customProfileNames", storedNames);
 
-            try (FileWriter writer = new FileWriter(dataFile)) {
-                GSON.toJson(json, writer);
-            }
+            AtomicFiles.write(dataFile.toPath(), writer -> GSON.toJson(json, writer));
+            return true;
         } catch (Exception e) {
             SeymourAnalyzer.LOGGER.error("Failed to save data", e);
+            return false;
         }
     }
 
@@ -363,8 +452,7 @@ public class ClothConfig {
 
     public void setMatchPriorities(List<MatchPriority> matchPriorities) {
         this.matchPriorities = matchPriorities;
-        // Clear highlight cache so items re-calculate with new priorities
-        ItemSlotHighlighter.getInstance().clearCache();
+        invalidateChangedHighlights();
     }
 
     /**
@@ -381,7 +469,7 @@ public class ClothConfig {
      */
     public void setHighlightColor(MatchPriority priority, int argb) {
         highlightColors.put(priority.name(), argb);
-        ItemSlotHighlighter.getInstance().clearCache();
+        invalidateChangedHighlights();
     }
 
     /**
@@ -389,7 +477,7 @@ public class ClothConfig {
      */
     public void resetHighlightColor(MatchPriority priority) {
         highlightColors.remove(priority.name());
-        ItemSlotHighlighter.getInstance().clearCache();
+        invalidateChangedHighlights();
     }
 
     /**

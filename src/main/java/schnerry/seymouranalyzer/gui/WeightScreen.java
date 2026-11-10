@@ -15,12 +15,13 @@ import schnerry.seymouranalyzer.data.CollectionManager;
 import schnerry.seymouranalyzer.data.CollectionFingerprint;
 import schnerry.seymouranalyzer.data.WeightCalculator;
 import schnerry.seymouranalyzer.util.SkyBlockProfileTracker;
+import schnerry.seymouranalyzer.util.StringUtility;
 
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import org.lwjgl.glfw.GLFW;
@@ -30,10 +31,12 @@ public final class WeightScreen extends ModScreen {
     private static final Map<String, CachedResult> RESULTS_BY_PROFILE = new ConcurrentHashMap<>();
     private String selectedProfileId = SkyBlockProfileTracker.ALL_PROFILES;
     private boolean profileDropdownOpen;
+    private final ProfileDropdown profileDropdown = new ProfileDropdown();
     private volatile boolean calculating;
     private volatile String phase = "Choose a profile and calculate";
     private volatile int calculationProgress;
     private volatile WeightCalculator.Result result;
+    private Thread calculationThread;
     private int scrollOffset;
     private int pieceBonusScrollOffset;
     private ViewMode viewMode = ViewMode.PIECES;
@@ -43,6 +46,14 @@ public final class WeightScreen extends ModScreen {
     private boolean sortAscending;
     private EditBox pieceSearchField;
     private String activePieceSearch = "";
+    private WeightCalculator.Result filteredResult;
+    private String filteredSearch;
+    private String filteredSortColumn;
+    private boolean filteredSortAscending;
+    private List<WeightCalculator.PieceWeight> cachedFilteredPieces = List.of();
+    private WeightCalculator.Result summaryResult;
+    private final Map<WeightCalculator.ContributionType, List<WeightCalculator.Breakdown>> cachedSummaryRows =
+        new java.util.EnumMap<>(WeightCalculator.ContributionType.class);
     private PieceContextMenu contextMenu;
     private static final int HEADER_Y = 75;
     private static final int START_Y = 95;
@@ -58,7 +69,9 @@ public final class WeightScreen extends ModScreen {
         super.init();
         if (result == null) result = cachedResultForCurrentCollection();
         Button profile = Button.builder(Component.literal("Profile: " + SkyBlockProfileTracker.getProfileLabel(selectedProfileId)), button -> {
-            profileDropdownOpen = !profileDropdownOpen; rebuildWidgets();
+            profileDropdownOpen = !profileDropdownOpen;
+            if (profileDropdownOpen) profileDropdown.reset();
+            rebuildWidgets();
         }).bounds(20, 10, 130, 20).build();
         addRenderableWidget(profile);
         Button calculate = Button.builder(Component.literal(calculating ? "§7Calculating..."
@@ -88,39 +101,79 @@ public final class WeightScreen extends ModScreen {
             });
             addRenderableWidget(pieceSearchField);
         }
-        if (profileDropdownOpen) for (Button option : ProfileDropdown.createOptions(20, 30, 130, selectedProfileId, profileId -> {
-            selectedProfileId = profileId;
-            profileDropdownOpen = false;
-            result = cachedResultForCurrentCollection();
-            scrollOffset = 0;
-            pieceBonusScrollOffset = 0;
-            rebuildWidgets();
-        })) addRenderableWidget(option);
+        if (profileDropdownOpen) for (Button option : profileDropdown.createOptions(this.width, this.height,
+                20, 10, 130, 20, selectedProfileId, this::selectProfile)) addRenderableWidget(option);
+    }
+
+    private void selectProfile(String profileId) {
+        cancelCalculation();
+        selectedProfileId = profileId;
+        profileDropdownOpen = false;
+        result = cachedResultForCurrentCollection();
+        scrollOffset = 0;
+        pieceBonusScrollOffset = 0;
+        rebuildWidgets();
     }
 
     private void calculate() {
-        if (calculating) return;
+        cancelCalculation();
         calculating = true; result = null; phase = "Preparing collection"; calculationProgress = 0; rebuildWidgets();
         String calculationProfileId = selectedProfileId;
-        List<ArmorPiece> selected = CollectionManager.getInstance().getCollection().values().stream()
+        List<ArmorPiece> selected = CollectionManager.getInstance().snapshot().pieces().values().stream()
             .filter(piece -> SkyBlockProfileTracker.ALL_PROFILES.equals(calculationProfileId)
                 || calculationProfileId.equals(piece.getProfileId())).toList();
         String collectionFingerprint = CollectionFingerprint.of(selected);
-        CompletableFuture.runAsync(() -> {
+        calculationThread = new Thread(() -> {
+            Thread worker = Thread.currentThread();
             try {
                 WeightCalculator.Result calculated = WeightCalculator.calculate(selected, update -> {
-                    phase = update.phase();
-                    calculationProgress = update.percent();
+                    minecraft.execute(() -> {
+                        if (calculationThread != worker) return;
+                        phase = update.phase();
+                        calculationProgress = update.percent();
+                    });
                 });
-                RESULTS_BY_PROFILE.put(calculationProfileId, new CachedResult(collectionFingerprint, calculated));
-                logUnlistedMatches(calculated);
-                minecraft.execute(() -> showUnlistedMatchAlert(calculated));
-                if (calculationProfileId.equals(selectedProfileId)) result = calculated;
-                phase = "Calculation complete";
+                minecraft.execute(() -> {
+                    if (calculationThread != worker) return;
+                    RESULTS_BY_PROFILE.put(calculationProfileId, new CachedResult(collectionFingerprint, calculated));
+                    logUnlistedMatches(calculated);
+                    showUnlistedMatchAlert(calculated);
+                    result = calculated;
+                    phase = "Calculation complete";
+                });
             }
-            catch (Exception exception) { phase = "Calculation failed; see log"; SeymourAnalyzer.LOGGER.error("[Weight] Calculation failed", exception); }
-            finally { calculating = false; if (minecraft != null) minecraft.execute(this::rebuildWidgets); }
-        });
+            catch (CancellationException ignored) {
+            }
+            catch (Exception exception) {
+                SeymourAnalyzer.LOGGER.error("[Weight] Calculation failed", exception);
+                minecraft.execute(() -> {
+                    if (calculationThread == worker) phase = "Calculation failed; see log";
+                });
+            }
+            finally {
+                minecraft.execute(() -> {
+                    if (calculationThread != worker) return;
+                    calculationThread = null;
+                    calculating = false;
+                    rebuildWidgets();
+                });
+            }
+        }, "Seymour Weight");
+        calculationThread.setDaemon(true);
+        calculationThread.setPriority(3);
+        calculationThread.start();
+    }
+
+    private void cancelCalculation() {
+        if (calculationThread != null) calculationThread.interrupt();
+        calculationThread = null;
+        calculating = false;
+        phase = "Choose a profile and calculate";
+    }
+
+    @Override public void removed() {
+        cancelCalculation();
+        super.removed();
     }
 
     @Override public void render(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
@@ -137,7 +190,7 @@ public final class WeightScreen extends ModScreen {
         if (result != null) drawResults(graphics, mouseX, mouseY);
         super.render(graphics, mouseX, mouseY, delta);
         if (contextMenu != null) drawContextMenu(graphics, mouseX, mouseY);
-        if (profileDropdownOpen) ProfileDropdown.renderModal(graphics, font, width, height, 20, 10, 130, 20, selectedProfileId);
+        if (profileDropdownOpen) profileDropdown.renderModal(graphics, font, width, height, 20, 10, 130, 20, selectedProfileId);
     }
 
     private void drawProgress(GuiGraphicsExtractor graphics) {
@@ -158,7 +211,6 @@ public final class WeightScreen extends ModScreen {
             return;
         }
         List<WeightCalculator.PieceWeight> pieces = filteredPieces();
-        pieces.sort(getPieceComparator());
         graphics.text(font, header("Name", "name"), 20, HEADER_Y, 0xFFAAAAAA);
         graphics.text(font, header("Hex", "hex"), 200, HEADER_Y, 0xFFAAAAAA);
         graphics.text(font, header("Match", "match"), 300, HEADER_Y, 0xFFAAAAAA);
@@ -261,19 +313,35 @@ public final class WeightScreen extends ModScreen {
     }
 
     private List<WeightCalculator.Breakdown> summaryRows(WeightCalculator.ContributionType type) {
-        return result.breakdowns().stream().filter(row -> row.type() == type)
-            .sorted(Comparator.comparingDouble(WeightCalculator.Breakdown::weight).reversed()).toList();
+        WeightCalculator.Result current = result;
+        if (summaryResult != current) {
+            cachedSummaryRows.clear();
+            summaryResult = current;
+        }
+        return cachedSummaryRows.computeIfAbsent(type, key -> current.breakdowns().stream()
+            .filter(row -> row.type() == key)
+            .sorted(Comparator.comparingDouble(WeightCalculator.Breakdown::weight).reversed()).toList());
     }
     private List<WeightCalculator.PieceWeight> filteredPieces() {
-        List<WeightCalculator.PieceWeight> pieces = new ArrayList<>(result.pieces());
+        WeightCalculator.Result current = result;
         String search = activePieceSearch.trim();
+        if (filteredResult == current && search.equals(filteredSearch)
+                && sortColumn.equals(filteredSortColumn) && sortAscending == filteredSortAscending) {
+            return cachedFilteredPieces;
+        }
+        List<WeightCalculator.PieceWeight> pieces = new ArrayList<>(current.pieces());
         if (!search.isEmpty()) {
             String searchLower = search.toLowerCase();
-            Pattern wildcard = wildcardPattern(search);
+            Pattern wildcard = StringUtility.compileHexSearchPattern(search.toUpperCase().replace("#", ""));
             pieces.removeIf(row -> !matchesSearch(row, searchLower, wildcard));
         }
 
         pieces.sort(getPieceComparator());
+        filteredResult = current;
+        filteredSearch = search;
+        filteredSortColumn = sortColumn;
+        filteredSortAscending = sortAscending;
+        cachedFilteredPieces = pieces;
         return pieces;
     }
 
@@ -292,24 +360,6 @@ public final class WeightScreen extends ModScreen {
             || row.bonuses().stream().anyMatch(bonus -> bonus.name().toLowerCase().contains(searchLower));
     }
 
-    private static Pattern wildcardPattern(String search) {
-        String normalized = search.toUpperCase().replace("#", "");
-        if (normalized.length() != 6 || !normalized.matches("[0-9A-FWXYZ]+")) return null;
-        StringBuilder regex = new StringBuilder("^");
-        Map<Character, Integer> groups = new java.util.HashMap<>();
-        for (int index = 0; index < normalized.length(); index++) {
-            char character = normalized.charAt(index);
-            if (character == 'X') regex.append("[0-9A-F]");
-            else if (character == 'W' || character == 'Y' || character == 'Z') {
-                Integer group = groups.get(character);
-                if (group == null) {
-                    groups.put(character, groups.size() + 1);
-                    regex.append("([0-9A-F])");
-                } else regex.append("\\").append(group);
-            } else regex.append(character);
-        }
-        return Pattern.compile(regex.append("$").toString());
-    }
     private String trimToWidth(String text, int maximumWidth) {
         if (font.width(text) <= maximumWidth) return text;
         String ellipsis = "…";
@@ -324,6 +374,11 @@ public final class WeightScreen extends ModScreen {
             || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_SHIFT);
     }
     @Override public boolean mouseScrolled(double x, double y, double horizontal, double vertical) {
+        if (profileDropdownOpen) {
+            profileDropdown.scroll(vertical, this.width, this.height, 20, 10, 130, 20);
+            rebuildWidgets();
+            return true;
+        }
         if (result != null) {
             int visible = Math.max(1, (height - START_Y - FOOTER_HEIGHT - (viewMode == ViewMode.SUMMARY ? 20 : 0)) / ROW_HEIGHT);
             int delta = vertical < 0 ? 1 : -1;
@@ -339,7 +394,18 @@ public final class WeightScreen extends ModScreen {
         return super.mouseScrolled(x, y, horizontal, vertical);
     }
     @Override public boolean mouseClicked(MouseButtonEvent click, boolean outOfBounds) {
-        if (profileDropdownOpen) { if (click.button() == 0) ProfileDropdown.getSelectedOption(click.x(), click.y(), 20, 10, 130, 20).ifPresent(id -> selectedProfileId = id); profileDropdownOpen = false; rebuildWidgets(); return true; }
+        if (profileDropdownOpen) {
+            if (click.button() == 0) {
+                var selected = profileDropdown.getSelectedOption(click.x(), click.y(), this.width, this.height, 20, 10, 130, 20);
+                if (selected.isPresent()) {
+                    selectProfile(selected.get());
+                    return true;
+                }
+            }
+            profileDropdownOpen = false;
+            rebuildWidgets();
+            return true;
+        }
         if (contextMenu != null && click.button() == 0) return handleContextMenuClick(click.x(), click.y());
         if (result != null && viewMode == ViewMode.PIECES && click.button() == 1 && openContextMenu(click.x(), click.y())) return true;
         if (result != null && viewMode == ViewMode.PIECES && click.button() == 0
@@ -414,6 +480,7 @@ public final class WeightScreen extends ModScreen {
     }
 
     @Override public boolean mouseDragged(MouseButtonEvent click, double deltaX, double deltaY) {
+        if (profileDropdownOpen) return true;
         if (draggingPieceBonusScrollbar && click.button() == 0 && result != null) {
             int visible = Math.max(1, (height - START_Y - FOOTER_HEIGHT - 20) / ROW_HEIGHT);
             updatePieceBonusScrollbarPosition(click.y(), visible);

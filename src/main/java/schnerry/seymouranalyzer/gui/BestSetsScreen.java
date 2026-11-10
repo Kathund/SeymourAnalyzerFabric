@@ -9,6 +9,7 @@ import schnerry.seymouranalyzer.SeymourAnalyzer;
 import schnerry.seymouranalyzer.config.ClothConfig;
 import schnerry.seymouranalyzer.data.ArmorPiece;
 import schnerry.seymouranalyzer.data.CollectionManager;
+import schnerry.seymouranalyzer.data.BestSetCalculator;
 import schnerry.seymouranalyzer.data.CollectionFingerprint;
 import schnerry.seymouranalyzer.util.ColorMath;
 import schnerry.seymouranalyzer.util.PieceTypeUtil;
@@ -16,34 +17,28 @@ import schnerry.seymouranalyzer.util.SkyBlockProfileTracker;
 
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
-import java.util.stream.Collectors;
 
-/**
- * Best Sets GUI - finds matching 4-piece armor sets
- * <p>
- * Algorithm:
- * 1. Generates ALL valid 4-piece combinations (where all pairwise ΔE ≤ 5.0)
- * 2. Sorts all combinations by average ΔE (best to worst)
- * 3. Greedily selects non-overlapping sets from the sorted list
- * <p>
- * Each piece is used only once across the greedily selected sets.
- */
+/** Best matching sets with greedy UUID-disjoint selection. */
 public class BestSetsScreen extends ModScreen {
     private List<ArmorSet> bestSets = new ArrayList<>();
     private boolean isCalculating = false;
-    private int calculationProgress = 0;
+    private volatile int calculationProgress = 0;
+    private volatile long calculationVersion;
     private int scrollOffset = 0;
+    private boolean draggingScrollbar;
     private ContextMenu contextMenu = null;
     private String selectedProfileId = SkyBlockProfileTracker.ALL_PROFILES;
     private boolean profileDropdownOpen;
+    private final ProfileDropdown profileDropdown = new ProfileDropdown();
     private boolean profileSelected;
     private boolean hasCalculated;
+    private boolean threePieceMode;
+    private boolean sortByAbsolute;
 
     private record CachedSets(List<ArmorSet> sets, String collectionFingerprint, long timestamp,
-                              boolean underDeltaTwoOnly, String profileId) {}
+                              boolean underDeltaTwoOnly, String profileId, boolean threePieceMode) {}
     private static volatile CachedSets cachedBestSets;
 
-    private static final int MAX_SETS = 100;
     private static final double MAX_DELTA_E = 5.0;
     private static final int ROW_HEIGHT = 92;
     private static final int START_Y = 90;
@@ -59,12 +54,18 @@ public class BestSetsScreen extends ModScreen {
 
         if (cached != null &&
             Objects.equals(cached.collectionFingerprint(), currentFingerprint) &&
-            cached.underDeltaTwoOnly() == ClothConfig.getInstance().isBestSetsUnderDeltaTwoOnly() &&
+            (cached.threePieceMode() || cached.underDeltaTwoOnly() == ClothConfig.getInstance().isBestSetsUnderDeltaTwoOnly()) &&
             Objects.equals(cached.profileId(), selectedProfileId) &&
             (currentTime - cached.timestamp()) < CACHE_VALIDITY_MS) {
+            threePieceMode = cached.threePieceMode();
             bestSets = new ArrayList<>(cached.sets());
+            sortSets(bestSets, sortByAbsolute);
             SeymourAnalyzer.LOGGER.info("[Best Sets] Loaded {} sets from cache", bestSets.size());
         }
+    }
+
+    private ScrollbarRenderer.Viewport viewport() {
+        return ScrollbarRenderer.viewport(this.height, START_Y, 30, ROW_HEIGHT);
     }
 
     @Override
@@ -77,25 +78,41 @@ public class BestSetsScreen extends ModScreen {
                 : isCalculating ? "§7Calculating..." : "§aCalculate Best Sets"),
             button -> {
                 if (profileSelected && !isCalculating) {
-                    calculateBestSets();
+                    calculateBestSets(false);
                 }
             })
-            .bounds(this.width / 2 - 75, 40, 150, 25)
+            .bounds(this.width / 2 - 155, 40, 150, 25)
             .build();
         calculateButton.active = profileSelected && !isCalculating;
         this.addRenderableWidget(calculateButton);
+        Button threePieceButton = Button.builder(Component.literal("Calculate 3/4 Sets"),
+                button -> calculateBestSets(true))
+            .bounds(this.width / 2 + 5, 40, 150, 25).build();
+        threePieceButton.active = profileSelected && !isCalculating;
+        this.addRenderableWidget(threePieceButton);
+        Button sortButton = Button.builder(Component.literal(sortByAbsolute ? "Sort: Abs ↑" : "Sort: ΔE ↑"), button -> {
+            sortByAbsolute = !sortByAbsolute;
+            sortSets(bestSets, sortByAbsolute);
+            scrollOffset = 0;
+            contextMenu = null;
+            rebuildWidgets();
+        }).bounds(this.width - 130, 40, 110, 25).build();
+        sortButton.active = !isCalculating && !bestSets.isEmpty();
+        this.addRenderableWidget(sortButton);
 
         Button profileSelector = Button.builder(
             Component.literal("Profile: " + SkyBlockProfileTracker.getProfileLabel(selectedProfileId)),
             button -> {
                 profileDropdownOpen = !profileDropdownOpen;
+                if (profileDropdownOpen) profileDropdown.reset();
                 this.rebuildWidgets();
             })
             .bounds(20, 40, 145, 25)
             .build();
         this.addRenderableWidget(profileSelector);
         if (profileDropdownOpen) {
-            for (Button option : ProfileDropdown.createOptions(20, 65, 145, selectedProfileId, profileId -> {
+            for (Button option : profileDropdown.createOptions(this.width, this.height, 20, 40, 145, 25, selectedProfileId, profileId -> {
+                cancelCalculation();
                 selectedProfileId = profileId;
                 profileDropdownOpen = false;
                 profileSelected = true;
@@ -117,7 +134,7 @@ public class BestSetsScreen extends ModScreen {
         guiGraphics.text(this.font, title, this.width / 2 - titleWidth / 2, 10, 0xFFFFFFFF);
 
         boolean underDeltaTwoOnly = ClothConfig.getInstance().isBestSetsUnderDeltaTwoOnly();
-        String modeText = underDeltaTwoOnly
+        String modeText = threePieceMode ? "§aMode: Top 200 three-piece sets (all combinations)" : underDeltaTwoOnly
             ? "§aMode: Average ΔE < 2.0"
             : "§7Mode: Top 100 sets";
         int modeWidth = this.font.width(modeText);
@@ -157,7 +174,7 @@ public class BestSetsScreen extends ModScreen {
                     110, 0xFF888888);
             } else {
                 String line1 = "§7Click button to calculate best matching sets";
-                String line2 = "§7This will find 4-piece sets with lowest color difference";
+                String line2 = "§7Find full or 3/4 sets with lowest color difference";
                 String line3 = "§7Each piece is used only ONCE across all sets";
 
                 guiGraphics.text(this.font, line1, this.width / 2 - this.font.width(line1) / 2, 100, 0xFF888888);
@@ -165,26 +182,29 @@ public class BestSetsScreen extends ModScreen {
                 guiGraphics.text(this.font, line3, this.width / 2 - this.font.width(line3) / 2, 130, 0xFF888888);
             }
         } else if (!bestSets.isEmpty()) {
-            String setsInfo = underDeltaTwoOnly
+            String setsInfo = !threePieceMode && underDeltaTwoOnly
                 ? "§7" + bestSets.size() + " sets with average ΔE < 2.0 - Each piece used once"
                 : "§7Top " + bestSets.size() + " sets (ΔE ≤ " + MAX_DELTA_E + ") - Each piece used once";
             guiGraphics.text(this.font, setsInfo, 20, START_Y - 10, 0xFF888888);
 
             // Draw visible sets
-            int maxVisible = 5;
+            scrollOffset = viewport().clampOffset(scrollOffset, bestSets.size());
+            int maxVisible = viewport().visibleItems();
             int visibleCount = Math.min(maxVisible, bestSets.size() - scrollOffset);
 
             for (int i = 0; i < visibleCount; i++) {
                 ArmorSet set = bestSets.get(scrollOffset + i);
-                int rowY = START_Y + (i * ROW_HEIGHT);
+                int rowY = viewport().rowY(scrollOffset + i, scrollOffset);
                 drawSetRow(guiGraphics, set, rowY, scrollOffset + i + 1);
             }
 
             // Scroll info
-            if (bestSets.size() > maxVisible) {
+            if (maxVisible > 0 && bestSets.size() > maxVisible) {
                 String scrollText = "§7(" + (scrollOffset + 1) + "-" + Math.min(scrollOffset + maxVisible, bestSets.size()) +
                                    " of " + bestSets.size() + ") §eScroll for more";
-                guiGraphics.text(this.font, scrollText, 20, START_Y + (maxVisible * ROW_HEIGHT) + 10, 0xFF888888);
+                guiGraphics.text(this.font, scrollText, 20, this.height - 20, 0xFF888888);
+                ScrollbarRenderer.renderVerticalScrollbar(guiGraphics, this.width - 15, viewport().top(),
+                    viewport().height(), scrollOffset, bestSets.size(), maxVisible);
             }
         }
 
@@ -195,7 +215,7 @@ public class BestSetsScreen extends ModScreen {
 
         super.render(guiGraphics, mouseX, mouseY, delta);
         if (profileDropdownOpen) {
-            ProfileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 20, 40, 145, 25, selectedProfileId);
+            profileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 20, 40, 145, 25, selectedProfileId);
         }
     }
 
@@ -208,20 +228,10 @@ public class BestSetsScreen extends ModScreen {
         int boxY = rowY + 15;
         int boxSize = 24;
 
-        ColorMath.RGB helmetRgb = ColorMath.hexToRgb(set.helmet.getHexcode());
-        ColorMath.RGB chestRgb = ColorMath.hexToRgb(set.chestplate.getHexcode());
-        ColorMath.RGB legsRgb = ColorMath.hexToRgb(set.leggings.getHexcode());
-        ColorMath.RGB bootsRgb = ColorMath.hexToRgb(set.boots.getHexcode());
-
-        // Draw color boxes
-        guiGraphics.fill(boxX, boxY, boxX + boxSize, boxY + boxSize,
-            0xFF000000 | (helmetRgb.r() << 16) | (helmetRgb.g() << 8) | helmetRgb.b());
-        guiGraphics.fill(boxX + boxSize, boxY, boxX + boxSize * 2, boxY + boxSize,
-            0xFF000000 | (chestRgb.r() << 16) | (chestRgb.g() << 8) | chestRgb.b());
-        guiGraphics.fill(boxX, boxY + boxSize, boxX + boxSize, boxY + boxSize * 2,
-            0xFF000000 | (legsRgb.r() << 16) | (legsRgb.g() << 8) | legsRgb.b());
-        guiGraphics.fill(boxX + boxSize, boxY + boxSize, boxX + boxSize * 2, boxY + boxSize * 2,
-            0xFF000000 | (bootsRgb.r() << 16) | (bootsRgb.g() << 8) | bootsRgb.b());
+        drawPieceSwatch(guiGraphics, set.helmet, boxX, boxY, boxSize);
+        drawPieceSwatch(guiGraphics, set.chestplate, boxX + boxSize, boxY, boxSize);
+        drawPieceSwatch(guiGraphics, set.leggings, boxX, boxY + boxSize, boxSize);
+        drawPieceSwatch(guiGraphics, set.boots, boxX + boxSize, boxY + boxSize, boxSize);
 
         // Border around 2x2 grid
         int totalBoxSize = boxSize * 2;
@@ -236,26 +246,17 @@ public class BestSetsScreen extends ModScreen {
         guiGraphics.text(this.font, "§8L", boxX + 3, boxY + boxSize + 5, 0xFFFFFFFF);
         guiGraphics.text(this.font, "§8B", boxX + boxSize + 3, boxY + boxSize + 5, 0xFFFFFFFF);
 
-        // Piece info (left side)
-        guiGraphics.text(this.font, "§7Helmet: §f" + set.helmet.getPieceName(), 80, rowY, 0xFFFFFFFF);
-        guiGraphics.text(this.font, "§8  #" + set.helmet.getHexcode().toUpperCase(), 80, rowY + 12, 0xFFFFFFFF);
-
-        guiGraphics.text(this.font, "§7Chest: §f" + set.chestplate.getPieceName(), 80, rowY + 24, 0xFFFFFFFF);
-        guiGraphics.text(this.font, "§8  #" + set.chestplate.getHexcode().toUpperCase(), 80, rowY + 36, 0xFFFFFFFF);
-
-        // Piece info (middle)
-        guiGraphics.text(this.font, "§7Legs: §f" + set.leggings.getPieceName(), 420, rowY, 0xFFFFFFFF);
-        guiGraphics.text(this.font, "§8  #" + set.leggings.getHexcode().toUpperCase(), 420, rowY + 12, 0xFFFFFFFF);
-
-        guiGraphics.text(this.font, "§7Boots: §f" + set.boots.getPieceName(), 420, rowY + 24, 0xFFFFFFFF);
-        guiGraphics.text(this.font, "§8  #" + set.boots.getHexcode().toUpperCase(), 420, rowY + 36, 0xFFFFFFFF);
+        drawPieceInfo(guiGraphics, "Helmet", set.helmet, 80, rowY);
+        drawPieceInfo(guiGraphics, "Chest", set.chestplate, 80, rowY + 24);
+        drawPieceInfo(guiGraphics, "Legs", set.leggings, 420, rowY);
+        drawPieceInfo(guiGraphics, "Boots", set.boots, 420, rowY + 24);
 
         // Statistics (right side)
         String avgColor = set.avgDeltaE <= 1.0 ? "§a" : (set.avgDeltaE <= 2.0 ? "§e" : "§6");
         guiGraphics.text(this.font, "§7Avg ΔE: " + avgColor + String.format("%.2f", set.avgDeltaE), 770, rowY, 0xFFFFFFFF);
         guiGraphics.text(this.font, "§7Avg Abs: §f" + String.format("%.2f", set.avgAbsoluteDistance), 770, rowY + 12, 0xFFFFFFFF);
         guiGraphics.text(this.font, "§7W/o worst: §b" + String.format("%.2f", set.avgWithout1), 770, rowY + 24, 0xFFFFFFFF);
-        guiGraphics.text(this.font, "§7W/o worst 2: §d" + String.format("%.2f", set.avgWithout2), 770, rowY + 36, 0xFFFFFFFF);
+        guiGraphics.text(this.font, Double.isNaN(set.avgWithout2) ? "§7Three distinct armor types" : "§7W/o worst 2: §d" + String.format("%.2f", set.avgWithout2), 770, rowY + 36, 0xFFFFFFFF);
         guiGraphics.text(this.font, "§7Worst: §c" + set.worstPieceType, 770, rowY + 48, 0xFFFFFFFF);
 
         // Average hex swatches
@@ -274,10 +275,20 @@ public class BestSetsScreen extends ModScreen {
         // Top 3 avg hex
         guiGraphics.fill(swatchX, top3SwatchY, swatchX + swatchSize, top3SwatchY + swatchSize,
             0xFF000000 | (top3Rgb.r() << 16) | (top3Rgb.g() << 8) | top3Rgb.b());
-        guiGraphics.text(this.font, "§7Top3: §f#" + set.top3AvgHex, swatchX + swatchSize + 3, top3SwatchY, 0xFFFFFFFF);
+        guiGraphics.text(this.font, (threePieceMode ? "§7Set: §f#" : "§7Top3: §f#") + set.top3AvgHex, swatchX + swatchSize + 3, top3SwatchY, 0xFFFFFFFF);
 
         // Separator line
         guiGraphics.fill(20, rowY + 87, this.width - 40, rowY + 88, 0xFF3C3C3C);
+    }
+
+    private void drawPieceSwatch(GuiGraphicsExtractor graphics, ArmorPiece piece, int x, int y, int size) {
+        int color = piece == null ? 0xFF282828 : 0xFF000000 | Integer.parseInt(piece.getHexcode(), 16);
+        graphics.fill(x, y, x + size, y + size, color);
+    }
+
+    private void drawPieceInfo(GuiGraphicsExtractor graphics, String label, ArmorPiece piece, int x, int y) {
+        graphics.text(font, "§7" + label + ": " + (piece == null ? "§8Ignored" : "§f" + piece.getPieceName()), x, y, 0xFFFFFFFF);
+        if (piece != null) graphics.text(font, "§8  #" + piece.getHexcode().toUpperCase(), x, y + 12, 0xFFFFFFFF);
     }
 
     @Override
@@ -288,7 +299,8 @@ public class BestSetsScreen extends ModScreen {
 
         if (profileDropdownOpen) {
             if (button == 0) {
-                ProfileDropdown.getSelectedOption(mouseX, mouseY, 20, 40, 145, 25).ifPresent(profileId -> {
+                profileDropdown.getSelectedOption(mouseX, mouseY, this.width, this.height, 20, 40, 145, 25).ifPresent(profileId -> {
+                    cancelCalculation();
                     selectedProfileId = profileId;
                     profileSelected = true;
                     bestSets.clear();
@@ -298,6 +310,14 @@ public class BestSetsScreen extends ModScreen {
             }
             profileDropdownOpen = false;
             this.rebuildWidgets();
+            return true;
+        }
+
+        if (button == 0 && viewport().maxScroll(bestSets.size()) > 0
+            && ScrollbarRenderer.isMouseOverScrollbar(mouseX, mouseY, this.width - 15,
+                viewport().top(), viewport().height())) {
+            draggingScrollbar = true;
+            dragScrollbar(mouseY);
             return true;
         }
 
@@ -322,30 +342,32 @@ public class BestSetsScreen extends ModScreen {
     }
 
     private void handleHexRightClick(double mouseX, double mouseY) {
-        int maxVisible = 5;
+        if (viewport().indexAt(mouseY, scrollOffset, bestSets.size()) < 0) return;
+        scrollOffset = viewport().clampOffset(scrollOffset, bestSets.size());
+        int maxVisible = viewport().visibleItems();
         int visibleCount = Math.min(maxVisible, bestSets.size() - scrollOffset);
 
         for (int i = 0; i < visibleCount; i++) {
             ArmorSet set = bestSets.get(scrollOffset + i);
-            int rowY = START_Y + (i * ROW_HEIGHT);
+            int rowY = viewport().rowY(scrollOffset + i, scrollOffset);
 
             // Check helmet hex
-            if (mouseX >= 80 && mouseX <= 230 && mouseY >= rowY + 10 && mouseY <= rowY + 24) {
+            if (set.helmet != null && mouseX >= 80 && mouseX <= 230 && mouseY >= rowY + 10 && mouseY <= rowY + 24) {
                 showContextMenu(set.helmet.getHexcode(), mouseX, mouseY);
                 return;
             }
             // Check chest hex
-            if (mouseX >= 80 && mouseX <= 230 && mouseY >= rowY + 34 && mouseY <= rowY + 48) {
+            if (set.chestplate != null && mouseX >= 80 && mouseX <= 230 && mouseY >= rowY + 34 && mouseY <= rowY + 48) {
                 showContextMenu(set.chestplate.getHexcode(), mouseX, mouseY);
                 return;
             }
             // Check legs hex
-            if (mouseX >= 420 && mouseX <= 570 && mouseY >= rowY + 10 && mouseY <= rowY + 24) {
+            if (set.leggings != null && mouseX >= 420 && mouseX <= 570 && mouseY >= rowY + 10 && mouseY <= rowY + 24) {
                 showContextMenu(set.leggings.getHexcode(), mouseX, mouseY);
                 return;
             }
             // Check boots hex
-            if (mouseX >= 420 && mouseX <= 570 && mouseY >= rowY + 34 && mouseY <= rowY + 48) {
+            if (set.boots != null && mouseX >= 420 && mouseX <= 570 && mouseY >= rowY + 34 && mouseY <= rowY + 48) {
                 showContextMenu(set.boots.getHexcode(), mouseX, mouseY);
                 return;
             }
@@ -397,8 +419,13 @@ public class BestSetsScreen extends ModScreen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
-        int maxVisible = 5;
-        int maxScroll = Math.max(0, bestSets.size() - maxVisible);
+        if (profileDropdownOpen) {
+            profileDropdown.scroll(verticalAmount, this.width, this.height, 20, 40, 145, 25);
+            this.rebuildWidgets();
+            return true;
+        }
+        scrollOffset = viewport().clampOffset(scrollOffset, bestSets.size());
+        int maxScroll = viewport().maxScroll(bestSets.size());
 
         if (verticalAmount > 0) {
             scrollOffset = Math.max(0, scrollOffset - 1);
@@ -409,263 +436,121 @@ public class BestSetsScreen extends ModScreen {
         return super.mouseScrolled(mouseX, mouseY, horizontalAmount, verticalAmount);
     }
 
-    private void calculateBestSets() {
-        String calculationProfileId = selectedProfileId;
-        boolean underDeltaTwoOnly = ClothConfig.getInstance().isBestSetsUnderDeltaTwoOnly();
+    private void dragScrollbar(double mouseY) {
+        scrollOffset = ScrollbarRenderer.calculateScrollFromDrag(mouseY, viewport().top(), viewport().height(),
+            bestSets.size(), viewport().visibleItems());
+    }
+
+    @Override
+    public boolean mouseDragged(MouseButtonEvent click, double deltaX, double deltaY) {
+        if (profileDropdownOpen) return true;
+        if (draggingScrollbar && click.button() == 0) {
+            dragScrollbar(click.y());
+            return true;
+        }
+        return super.mouseDragged(click, deltaX, deltaY);
+    }
+
+    @Override
+    public boolean mouseReleased(MouseButtonEvent click) {
+        if (click.button() == 0 && draggingScrollbar) {
+            draggingScrollbar = false;
+            return true;
+        }
+        return super.mouseReleased(click);
+    }
+
+    private void cancelCalculation() {
+        calculationVersion++;
+        isCalculating = false;
+    }
+
+    @Override
+    public void removed() {
+        cancelCalculation();
+        super.removed();
+    }
+
+    private void calculateBestSets(boolean threePiece) {
+        threePieceMode = threePiece;
+        scrollOffset = 0;
+        contextMenu = null;
+        String profileId = selectedProfileId;
+        boolean underTwo = ClothConfig.getInstance().isBestSetsUnderDeltaTwoOnly();
+        CollectionManager manager = CollectionManager.getInstance();
+        CollectionManager.Snapshot snapshot = manager.snapshot();
+        long version = ++calculationVersion;
         isCalculating = true;
         calculationProgress = 0;
         bestSets.clear();
         hasCalculated = false;
+        rebuildWidgets();
 
-        // Re-init to update button state
-        this.minecraft.execute(this::init);
-
-        // Run calculation asynchronously
         CompletableFuture.runAsync(() -> {
             try {
-                performCalculation(calculationProfileId, underDeltaTwoOnly);
-            } catch (Exception e) {
-                SeymourAnalyzer.LOGGER.error("[Best Sets] Calculation failed", e);
+                List<ArmorPiece> pieces = snapshot.pieces().values().stream()
+                    .filter(piece -> SkyBlockProfileTracker.ALL_PROFILES.equals(profileId)
+                        || profileId.equals(piece.getProfileId()))
+                    .toList();
+                java.util.function.IntConsumer progress = value -> {
+                    if (calculationVersion == version) calculationProgress = value;
+                };
+                java.util.function.BooleanSupplier cancelled = () -> calculationVersion != version
+                    || manager.getChecklistRevision() != snapshot.checklistRevision();
+                List<BestSetCalculator.SetScore> scores = threePiece
+                    ? BestSetCalculator.findThreePieceSets(pieces, progress, cancelled)
+                    : BestSetCalculator.findSets(pieces, underTwo, progress, cancelled);
+                List<ArmorSet> selected = scores.stream().map(score -> toArmorSet(score.pieces())).toList();
+                String fingerprint = CollectionFingerprint.of(snapshot.pieces().values());
+                minecraft.execute(() -> {
+                    if (calculationVersion != version) return;
+                    if (manager.getChecklistRevision() == snapshot.checklistRevision()
+                        && Objects.equals(selectedProfileId, profileId)
+                        && threePieceMode == threePiece
+                        && (threePiece || ClothConfig.getInstance().isBestSetsUnderDeltaTwoOnly() == underTwo)) {
+                        cachedBestSets = new CachedSets(selected, fingerprint,
+                            System.currentTimeMillis(), underTwo, profileId, threePiece);
+                        bestSets = new ArrayList<>(selected);
+                        sortSets(bestSets, sortByAbsolute);
+                        hasCalculated = true;
+                    }
+                });
+            } catch (java.util.concurrent.CancellationException ignored) {
+            } catch (Exception exception) {
+                SeymourAnalyzer.LOGGER.error("[Best Sets] Calculation failed", exception);
             } finally {
-                isCalculating = false;
-                calculationProgress = 100;
-
-                // Re-init to update button state back
-                this.minecraft.execute(this::init);
+                minecraft.execute(() -> {
+                    if (calculationVersion != version) return;
+                    isCalculating = false;
+                    rebuildWidgets();
+                });
             }
         });
     }
 
-    private void performCalculation(String calculationProfileId, boolean underDeltaTwoOnly) {
-        long startTime = System.currentTimeMillis();
-
-        // Categorize pieces by type
-        Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
-        String sourceFingerprint = CollectionFingerprint.of(collection.values());
-        if (!SkyBlockProfileTracker.ALL_PROFILES.equals(calculationProfileId)) {
-            collection = collection.entrySet().stream()
-                .filter(entry -> calculationProfileId.equals(entry.getValue().getProfileId()))
-                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-        }
-
-        List<PieceWithLab> helmets = new ArrayList<>();
-        List<PieceWithLab> chestplates = new ArrayList<>();
-        List<PieceWithLab> leggings = new ArrayList<>();
-        List<PieceWithLab> boots = new ArrayList<>();
-
-        calculationProgress = 5;
-
-        // Pre-calculate LAB values for ALL pieces (huge optimization - done once instead of 6x per set)
-        for (ArmorPiece piece : collection.values()) {
-            if (piece.getHexcode() == null || piece.getPieceName() == null) continue;
-
-            String type = PieceTypeUtil.detectPieceType(piece.getPieceName());
-            if (type == null) {
-                continue;
-            }
-            PieceWithLab pwl = new PieceWithLab(piece);
-
-            switch (type) {
-                case "helmet" -> helmets.add(pwl);
-                case "chestplate" -> chestplates.add(pwl);
-                case "leggings" -> leggings.add(pwl);
-                case "boots" -> boots.add(pwl);
-            }
-        }
-
-        SeymourAnalyzer.LOGGER.info("[Best Sets] Pieces: {} helmets, {} chests, {} legs, {} boots",
-            helmets.size(), chestplates.size(), leggings.size(), boots.size());
-
-        calculationProgress = 10;
-
-        // Pre-filter: Remove pieces that can't possibly match with ANY other piece
-        helmets = filterViablePieces(helmets, Arrays.asList(chestplates, leggings, boots));
-        chestplates = filterViablePieces(chestplates, Arrays.asList(helmets, leggings, boots));
-        leggings = filterViablePieces(leggings, Arrays.asList(helmets, chestplates, boots));
-        boots = filterViablePieces(boots, Arrays.asList(helmets, chestplates, leggings));
-
-        SeymourAnalyzer.LOGGER.info("[Best Sets] After filtering: {} helmets, {} chests, {} legs, {} boots",
-            helmets.size(), chestplates.size(), leggings.size(), boots.size());
-
-        calculationProgress = 15;
-
-        // Generate ALL valid 4-piece combinations and calculate their scores
-        List<ArmorSet> allValidSets = Collections.synchronizedList(new ArrayList<>());
-
-        long totalCombinations = (long) helmets.size() * chestplates.size() * leggings.size() * boots.size();
-        final long[] processedCombinations = {0};
-        final int[] lastProgress = {15};
-
-        SeymourAnalyzer.LOGGER.info("[Best Sets] Total theoretical combinations: {}", totalCombinations);
-
-        // Make lists final for lambda
-        final List<PieceWithLab> finalChestplates = chestplates;
-        final List<PieceWithLab> finalLeggings = leggings;
-        final List<PieceWithLab> finalBoots = boots;
-
-        // Process in parallel for better performance
-        helmets.parallelStream().forEach(helmet -> {
-            for (PieceWithLab chest : finalChestplates) {
-                // Quick validation - check if helmet-chest pair is within threshold
-                double hcDelta = ColorMath.calculateDeltaEWithLab(helmet.lab, chest.lab);
-                if (hcDelta > MAX_DELTA_E) {
-                    synchronized (processedCombinations) {
-                        processedCombinations[0] += (long) finalLeggings.size() * finalBoots.size();
-                    }
-                    continue;
-                }
-
-                for (PieceWithLab leg : finalLeggings) {
-                    // Check if adding legs keeps us within threshold
-                    double hlDelta = ColorMath.calculateDeltaEWithLab(helmet.lab, leg.lab);
-                    double clDelta = ColorMath.calculateDeltaEWithLab(chest.lab, leg.lab);
-
-                    if (hlDelta > MAX_DELTA_E || clDelta > MAX_DELTA_E) {
-                        synchronized (processedCombinations) {
-                            processedCombinations[0] += finalBoots.size();
-                        }
-                        continue;
-                    }
-
-                    for (PieceWithLab boot : finalBoots) {
-                        synchronized (processedCombinations) {
-                            processedCombinations[0]++;
-
-                            // Update progress every 5000 combinations (cap at 80 for this phase)
-                            if (processedCombinations[0] % 5000 == 0) {
-                                int newProgress = 15 + (int)((processedCombinations[0] * 65.0) / totalCombinations);
-                                newProgress = Math.min(80, newProgress);
-                                if (newProgress > lastProgress[0]) {
-                                    calculationProgress = newProgress;
-                                    lastProgress[0] = newProgress;
-                                }
-                            }
-                        }
-
-                        // Check if all pieces are different (no reuse within a set)
-                        if (helmet.piece.getUuid().equals(chest.piece.getUuid()) ||
-                            helmet.piece.getUuid().equals(leg.piece.getUuid()) ||
-                            helmet.piece.getUuid().equals(boot.piece.getUuid()) ||
-                            chest.piece.getUuid().equals(leg.piece.getUuid()) ||
-                            chest.piece.getUuid().equals(boot.piece.getUuid()) ||
-                            leg.piece.getUuid().equals(boot.piece.getUuid())) {
-                            continue;
-                        }
-
-                        // Check boots deltas
-                        double hbDelta = ColorMath.calculateDeltaEWithLab(helmet.lab, boot.lab);
-                        double cbDelta = ColorMath.calculateDeltaEWithLab(chest.lab, boot.lab);
-                        double lbDelta = ColorMath.calculateDeltaEWithLab(leg.lab, boot.lab);
-
-                        // All pairwise deltas must be within threshold
-                        if (hbDelta > MAX_DELTA_E || cbDelta > MAX_DELTA_E || lbDelta > MAX_DELTA_E) {
-                            continue;
-                        }
-
-                        // Create the set with pre-computed deltas
-                        ArmorSet set = new ArmorSet(
-                            helmet.piece, chest.piece, leg.piece, boot.piece,
-                            hcDelta, hlDelta, hbDelta, clDelta, cbDelta, lbDelta
-                        );
-
-                        if (set.avgDeltaE <= MAX_DELTA_E) {
-                            allValidSets.add(set);
-                        }
-                    }
-                }
-            }
-        });
-
-        calculationProgress = 85;
-        SeymourAnalyzer.LOGGER.info("[Best Sets] Found {} valid combinations", allValidSets.size());
-
-        // Sort all valid sets by average delta E (best first)
-        allValidSets.sort(Comparator.comparingDouble(set -> set.avgDeltaE));
-
-        calculationProgress = 90;
-
-        // Select the best non-overlapping sets (greedy selection from sorted list)
-        List<ArmorSet> selectedSets = new ArrayList<>();
-        Set<String> usedUuids = new HashSet<>();
-
-        for (ArmorSet set : allValidSets) {
-            if (underDeltaTwoOnly && set.avgDeltaE >= 2.0) {
-                continue;
-            }
-            if (!underDeltaTwoOnly && selectedSets.size() >= MAX_SETS) {
-                break;
-            }
-
-            // Check if any piece in this set is already used
-            if (usedUuids.contains(set.helmet.getUuid()) ||
-                usedUuids.contains(set.chestplate.getUuid()) ||
-                usedUuids.contains(set.leggings.getUuid()) ||
-                usedUuids.contains(set.boots.getUuid())) {
-                continue;
-            }
-
-            // This set doesn't overlap with any selected set - add it
-            selectedSets.add(set);
-            usedUuids.add(set.helmet.getUuid());
-            usedUuids.add(set.chestplate.getUuid());
-            usedUuids.add(set.leggings.getUuid());
-            usedUuids.add(set.boots.getUuid());
-        }
-
-        calculationProgress = 95;
-
-        cachedBestSets = new CachedSets(new ArrayList<>(selectedSets), sourceFingerprint,
-            System.currentTimeMillis(), underDeltaTwoOnly, calculationProfileId);
-        this.minecraft.execute(() -> {
-            if (Objects.equals(selectedProfileId, calculationProfileId)) {
-                bestSets = selectedSets;
-                hasCalculated = true;
-            }
-        });
-
-        long endTime = System.currentTimeMillis();
-        long totalTimeMs = endTime - startTime;
-        double totalTimeSec = totalTimeMs / 1000.0;
-        SeymourAnalyzer.LOGGER.info("[Best Sets] Selected {} optimal sets in {}ms ({} seconds)",
-            selectedSets.size(), totalTimeMs, String.format("%.2f", totalTimeSec));
+    static void sortSets(List<ArmorSet> sets, boolean byAbsolute) {
+        Comparator<ArmorSet> byDelta = Comparator.comparingDouble(set -> set.avgDeltaE);
+        Comparator<ArmorSet> byAbs = Comparator.comparingDouble(set -> set.avgAbsoluteDistance);
+        sets.sort(byAbsolute ? byAbs.thenComparing(byDelta) : byDelta.thenComparing(byAbs));
     }
 
-    /**
-     * Pre-filter pieces that can't possibly match with ANY piece from other types
-     */
-    private List<PieceWithLab> filterViablePieces(List<PieceWithLab> pieces, List<List<PieceWithLab>> otherTypesLists) {
-        return pieces.stream()
-            .filter(piece -> {
-                // Check if this piece can match with at least one piece from EACH other type
-                for (List<PieceWithLab> otherType : otherTypesLists) {
-                    boolean hasMatch = otherType.stream()
-                        .anyMatch(other -> ColorMath.calculateDeltaEWithLab(piece.lab, other.lab) <= MAX_DELTA_E);
-                    if (!hasMatch) {
-                        return false; // Can't form a valid set
-                    }
-                }
-                return true;
-            })
-            .collect(Collectors.toList());
-    }
-
-    /**
-     * Wrapper class to hold piece and pre-computed LAB values
-     */
-    private static class PieceWithLab {
-        final ArmorPiece piece;
-        final ColorMath.LAB lab;
-
-        PieceWithLab(ArmorPiece piece) {
-            this.piece = piece;
-            this.lab = ColorMath.hexToLab(piece.getHexcode());
-        }
+    static ArmorSet toArmorSet(List<ArmorPiece> pieces) {
+        if (pieces.size() == 3) return new ArmorSet(pieces);
+        ColorMath.LAB[] labs = pieces.stream().map(piece -> ColorMath.hexToLab(piece.getHexcode()))
+            .toArray(ColorMath.LAB[]::new);
+        return new ArmorSet(pieces.get(0), pieces.get(1), pieces.get(2), pieces.get(3),
+            ColorMath.calculateDeltaEWithLab(labs[0], labs[1]),
+            ColorMath.calculateDeltaEWithLab(labs[0], labs[2]),
+            ColorMath.calculateDeltaEWithLab(labs[0], labs[3]),
+            ColorMath.calculateDeltaEWithLab(labs[1], labs[2]),
+            ColorMath.calculateDeltaEWithLab(labs[1], labs[3]),
+            ColorMath.calculateDeltaEWithLab(labs[2], labs[3]));
     }
 
     /**
      * Represents a complete 4-piece armor set with statistics
      */
-    private static class ArmorSet {
+    static class ArmorSet {
         final ArmorPiece helmet;
         final ArmorPiece chestplate;
         final ArmorPiece leggings;
@@ -679,6 +564,36 @@ public class BestSetsScreen extends ModScreen {
 
         final String avgHex;      // Average hex of all 4 pieces
         final String top3AvgHex;  // Average hex of best 3 pieces (excluding worst)
+
+        ArmorSet(List<ArmorPiece> pieces) {
+            Map<String, ArmorPiece> byType = new HashMap<>();
+            for (ArmorPiece piece : pieces) byType.put(PieceTypeUtil.detectPieceType(piece.getPieceName()), piece);
+            helmet = byType.get("helmet");
+            chestplate = byType.get("chestplate");
+            leggings = byType.get("leggings");
+            boots = byType.get("boots");
+            double deltaSum = 0;
+            double absoluteSum = 0;
+            double closest = Double.POSITIVE_INFINITY;
+            double[] totals = new double[3];
+            for (int first = 0; first < 3; first++) for (int second = first + 1; second < 3; second++) {
+                double delta = ColorMath.calculateDeltaE(pieces.get(first).getHexcode(), pieces.get(second).getHexcode());
+                deltaSum += delta;
+                absoluteSum += ColorMath.calculateAbsoluteDistance(pieces.get(first).getHexcode(), pieces.get(second).getHexcode());
+                closest = Math.min(closest, delta);
+                totals[first] += delta;
+                totals[second] += delta;
+            }
+            avgDeltaE = deltaSum / 3;
+            avgAbsoluteDistance = absoluteSum / 3;
+            avgWithout1 = closest;
+            avgWithout2 = Double.NaN;
+            int worst = 0;
+            for (int index = 1; index < 3; index++) if (totals[index] > totals[worst]) worst = index;
+            worstPieceType = PieceTypeUtil.detectPieceType(pieces.get(worst).getPieceName());
+            avgHex = computeAvgHex(pieces.toArray(new ArmorPiece[0]));
+            top3AvgHex = avgHex;
+        }
 
         // Constructor with pre-computed deltas
         ArmorSet(ArmorPiece helmet, ArmorPiece chestplate, ArmorPiece leggings, ArmorPiece boots,

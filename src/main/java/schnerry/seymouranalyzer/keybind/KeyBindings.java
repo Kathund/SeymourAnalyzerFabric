@@ -5,21 +5,16 @@ import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenEvents;
 import net.fabricmc.fabric.api.client.screen.v1.ScreenKeyboardEvents;
 import net.minecraft.client.KeyMapping;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.resources.Identifier;
 import com.mojang.blaze3d.platform.InputConstants;
 import org.lwjgl.glfw.GLFW;
-import schnerry.seymouranalyzer.SeymourAnalyzer;
-import schnerry.seymouranalyzer.command.SeymourCommand;
 import schnerry.seymouranalyzer.config.ConfigScreen;
 import schnerry.seymouranalyzer.debug.ItemDebugger;
 import schnerry.seymouranalyzer.gui.ArmorChecklistScreen;
 import schnerry.seymouranalyzer.gui.DatabaseScreen;
-import schnerry.seymouranalyzer.render.InfoBoxRenderer;
-import schnerry.seymouranalyzer.render.ItemSlotHighlighter;
 import schnerry.seymouranalyzer.scanner.ChestSpaceTracker;
 import schnerry.seymouranalyzer.util.ItemStackUtils;
 
@@ -123,50 +118,23 @@ public class KeyBindings {
             }
         });
 
-        // debugCaptureKey needs to work while a screen is open.
         ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
-            if (screen instanceof AbstractContainerScreen<?>) {
-                ScreenKeyboardEvents.afterKeyPress(screen).register(
-                    (Screen s, KeyEvent context) -> {
-                        InputConstants.Key boundKey = KeyMappingHelper.getBoundKeyOf(debugCaptureKey);
-                        if (isBoundKeyPress(boundKey, context)) {
-                            ItemDebugger.getInstance().onCaptureKeyPressed();
-                        }
-                    }
-                );
-            }
-        });
-
-        // copyPieceKey needs to work while a screen is open.
-        ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
-            if (screen instanceof AbstractContainerScreen<?>) {
-                ScreenKeyboardEvents.afterKeyPress(screen).register(
-                    (Screen s, KeyEvent context) -> {
-                        InputConstants.Key boundKey = KeyMappingHelper.getBoundKeyOf(copyPieceKey);
-                        if (isBoundKeyPress(boundKey, context)) {
-                            ItemDebugger.getInstance().copyCurrentPieceHexToClipboard();
-                        }
-                    }
-                );
-            }
-        });
-
-        // openPieceInDBKey needs to work while a screen is open.
-        ScreenEvents.AFTER_INIT.register((client, screen, scaledWidth, scaledHeight) -> {
-            if (screen instanceof AbstractContainerScreen<?>) {
-                ScreenKeyboardEvents.afterKeyPress(screen).register(
-                    (Screen s, KeyEvent context) -> {
-                        InputConstants.Key boundKey = KeyMappingHelper.getBoundKeyOf(openPieceInDBKey);
-                        if (isBoundKeyPress(boundKey, context)) {
-                            String hex = ItemStackUtils.extractHex(InfoBoxRenderer.getInstance().getLastHoveredStack());
-                            Minecraft mc = Minecraft.getInstance();
-                            DatabaseScreen dbScreen = new DatabaseScreen(screen);
-                            dbScreen.setInitialSearch(hex);
-                            mc.gui.setScreen(dbScreen);
-                        }
-                    }
-                );
-            }
+            if (!(screen instanceof AbstractContainerScreen<?>)) return;
+            ScreenKeyboardEvents.afterKeyPress(screen).register((Screen current, KeyEvent context) -> {
+                if (isBoundKeyPress(KeyMappingHelper.getBoundKeyOf(debugCaptureKey), context)) {
+                    ItemDebugger.getInstance().onCaptureKeyPressed();
+                }
+                if (isBoundKeyPress(KeyMappingHelper.getBoundKeyOf(copyPieceKey), context)) {
+                    ItemDebugger.getInstance().copyCurrentPieceHexToClipboard();
+                }
+                if (isBoundKeyPress(KeyMappingHelper.getBoundKeyOf(openPieceInDBKey), context)) {
+                    String hex = ItemStackUtils.extractHex(ItemStackUtils.getHoveredStack(current));
+                    if (hex == null) return;
+                    DatabaseScreen database = new DatabaseScreen(current);
+                    database.setHexSearch(hex);
+                    client.gui.setScreen(database);
+                }
+            });
         });
     }
 

@@ -7,6 +7,24 @@ import net.minecraft.client.gui.GuiGraphicsExtractor;
  */
 public class ScrollbarRenderer {
 
+    public static Viewport viewport(int screenHeight, int top, int bottomPadding, int rowHeight) {
+        if (rowHeight <= 0) throw new IllegalArgumentException("Row height must be positive");
+        return new Viewport(top, Math.max(top, screenHeight - bottomPadding), rowHeight);
+    }
+
+    public record Viewport(int top, int bottom, int rowHeight) {
+        public int height() { return bottom - top; }
+        public int visibleItems() { return height() / rowHeight; }
+        public int maxScroll(int total) { return visibleItems() == 0 ? 0 : Math.max(0, total - visibleItems()); }
+        public int clampOffset(int offset, int total) { return Math.clamp(offset, 0, maxScroll(total)); }
+        public int rowY(int index, int offset) { return top + (index - offset) * rowHeight; }
+        public int indexAt(double mouseY, int offset, int total) {
+            if (mouseY < top || mouseY >= top + visibleItems() * rowHeight) return -1;
+            int index = offset + (int) ((mouseY - top) / rowHeight);
+            return index < total ? index : -1;
+        }
+    }
+
     /**
      * Renders a vertical scrollbar on the right side of a content area
      *
@@ -20,7 +38,7 @@ public class ScrollbarRenderer {
      */
     public static void renderVerticalScrollbar(GuiGraphicsExtractor guiGraphics, int x, int y, int height,
                                                int scrollOffset, int totalItems, int visibleItems) {
-        if (totalItems <= visibleItems) {
+        if (height <= 0 || visibleItems <= 0 || totalItems <= visibleItems) {
             // No need for scrollbar
             return;
         }
@@ -33,9 +51,9 @@ public class ScrollbarRenderer {
 
         // Calculate thumb size and position
         float thumbHeightRatio = (float) visibleItems / totalItems;
-        int thumbHeight = Math.max(20, (int) (height * thumbHeightRatio));
+        int thumbHeight = Math.min(height, Math.max(20, (int) (height * thumbHeightRatio)));
 
-        float scrollRatio = (float) scrollOffset / (totalItems - visibleItems);
+        float scrollRatio = (float) Math.clamp(scrollOffset, 0, totalItems - visibleItems) / (totalItems - visibleItems);
         int thumbY = y + (int) ((height - thumbHeight) * scrollRatio);
 
         // Draw scrollbar thumb (lighter gray with slight hover effect)
@@ -61,7 +79,7 @@ public class ScrollbarRenderer {
     public static void renderVerticalScrollbar(GuiGraphicsExtractor guiGraphics, int x, int y, int height,
                                                int scrollOffset, int totalItems, int visibleItems,
                                                int trackColor, int thumbColor) {
-        if (totalItems <= visibleItems) {
+        if (height <= 0 || visibleItems <= 0 || totalItems <= visibleItems) {
             return;
         }
 
@@ -73,9 +91,9 @@ public class ScrollbarRenderer {
 
         // Calculate thumb size and position
         float thumbHeightRatio = (float) visibleItems / totalItems;
-        int thumbHeight = Math.max(20, (int) (height * thumbHeightRatio));
+        int thumbHeight = Math.min(height, Math.max(20, (int) (height * thumbHeightRatio)));
 
-        float scrollRatio = (float) scrollOffset / (totalItems - visibleItems);
+        float scrollRatio = (float) Math.clamp(scrollOffset, 0, totalItems - visibleItems) / (totalItems - visibleItems);
         int thumbY = y + (int) ((height - thumbHeight) * scrollRatio);
 
         // Draw scrollbar thumb
@@ -95,7 +113,7 @@ public class ScrollbarRenderer {
     public static boolean isMouseOverScrollbar(double mouseX, double mouseY, int scrollbarX,
                                                int scrollbarY, int scrollbarHeight) {
         int scrollbarWidth = 6;
-        return mouseX >= scrollbarX && mouseX <= scrollbarX + scrollbarWidth &&
+        return scrollbarHeight > 0 && mouseX >= scrollbarX && mouseX <= scrollbarX + scrollbarWidth &&
                mouseY >= scrollbarY && mouseY <= scrollbarY + scrollbarHeight;
     }
 
@@ -111,17 +129,18 @@ public class ScrollbarRenderer {
      */
     public static int calculateScrollFromDrag(double mouseY, int scrollbarY, int scrollbarHeight,
                                              int totalItems, int visibleItems) {
-        if (totalItems <= visibleItems) {
+        if (scrollbarHeight <= 0 || visibleItems <= 0 || totalItems <= visibleItems) {
             return 0;
         }
 
         float thumbHeightRatio = (float) visibleItems / totalItems;
-        int thumbHeight = Math.max(20, (int) (scrollbarHeight * thumbHeightRatio));
+        int thumbHeight = Math.min(scrollbarHeight, Math.max(20, (int) (scrollbarHeight * thumbHeightRatio)));
 
         // Calculate where the mouse is relative to the scrollbar
         float relativeY = (float) (mouseY - scrollbarY - thumbHeight / 2.0);
         float scrollableHeight = scrollbarHeight - thumbHeight;
 
+        if (scrollableHeight <= 0) return mouseY < scrollbarY + scrollbarHeight / 2.0 ? 0 : totalItems - visibleItems;
         float scrollRatio = Math.clamp(relativeY / scrollableHeight, 0, 1);
         int maxScroll = totalItems - visibleItems;
 

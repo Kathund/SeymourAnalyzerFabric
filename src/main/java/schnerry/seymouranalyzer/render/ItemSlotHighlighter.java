@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Highlights armor pieces in inventory GUIs based on tier, custom colors, fade dyes, etc.
@@ -22,6 +23,8 @@ import java.util.WeakHashMap;
  */
 public class ItemSlotHighlighter {
     private static ItemSlotHighlighter instance;
+    private static final AtomicLong cacheRevision = new AtomicLong();
+    private long appliedCacheRevision;
     private final Set<String> searchHexes = new HashSet<>();
     private final ChestScanner scanner = new ChestScanner();
 
@@ -49,7 +52,7 @@ public class ItemSlotHighlighter {
     public void addSearchHex(String hex) {
         searchHexes.add(hex.toUpperCase());
         // Clear cache when search changes since highlight colors will change
-        itemCache.clear();
+        invalidateCachedItems();
     }
 
     /**
@@ -58,7 +61,7 @@ public class ItemSlotHighlighter {
     public void clearSearchHexes() {
         searchHexes.clear();
         // Clear cache when search changes since highlight colors will change
-        itemCache.clear();
+        invalidateCachedItems();
     }
 
     /**
@@ -72,7 +75,19 @@ public class ItemSlotHighlighter {
      * Clear the item cache (used when priorities or config changes)
      */
     public void clearCache() {
-        itemCache.clear();
+        invalidateCachedItems();
+    }
+
+    public static void invalidateCachedItems() {
+        cacheRevision.incrementAndGet();
+    }
+
+    private void refreshItemCache() {
+        long revision = cacheRevision.get();
+        if (appliedCacheRevision != revision) {
+            itemCache.clear();
+            appliedCacheRevision = revision;
+        }
     }
 
     /**
@@ -89,6 +104,8 @@ public class ItemSlotHighlighter {
         // Check if it's a Seymour armor piece (fast name check)
         String itemName = stack.getHoverName().getString();
         if (!ChestScanner.isSeymourArmor(itemName)) return;
+
+        refreshItemCache();
 
         // Check cache first
         CachedItemData cachedData = itemCache.get(stack);
@@ -184,20 +201,23 @@ public class ItemSlotHighlighter {
             }
         }
 
-        // If no matches, return null
-        if (possibleMatches.isEmpty()) {
-            return null;
-        }
+        return chooseHighlightColor(possibleMatches, config.getMatchPriorities(),
+            analysis == null ? null : analysis.bestMatch());
+    }
 
-        // Find the highest priority match based on user's priority order
-        java.util.List<schnerry.seymouranalyzer.config.MatchPriority> priorities = config.getMatchPriorities();
-        for (schnerry.seymouranalyzer.config.MatchPriority priority : priorities) {
-            if (possibleMatches.containsKey(priority)) {
-                return possibleMatches.get(priority);
-            }
+    static Integer chooseHighlightColor(Map<MatchPriority, Integer> possibleMatches,
+                                        java.util.List<MatchPriority> priorities,
+                                        ColorAnalyzer.ColorMatch bestMatch) {
+        if (possibleMatches.isEmpty()) return null;
+        if (bestMatch != null && bestMatch.absoluteDistance() == 0) {
+            if (possibleMatches.containsKey(MatchPriority.SEARCH)) return possibleMatches.get(MatchPriority.SEARCH);
+            MatchPriority exactPriority = bestMatch.isCustom() ? MatchPriority.CUSTOM_T1
+                : bestMatch.isFade() ? MatchPriority.FADE_T0 : MatchPriority.NORMAL_T0;
+            if (possibleMatches.containsKey(exactPriority)) return possibleMatches.get(exactPriority);
         }
-
-        // Fallback: return any match
+        for (MatchPriority priority : priorities) {
+            if (possibleMatches.containsKey(priority)) return possibleMatches.get(priority);
+        }
         return possibleMatches.values().iterator().next();
     }
 

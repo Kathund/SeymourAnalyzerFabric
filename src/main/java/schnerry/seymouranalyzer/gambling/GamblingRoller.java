@@ -11,6 +11,8 @@ import schnerry.seymouranalyzer.data.ColorDatabase;
 import schnerry.seymouranalyzer.util.ColorMath;
 
 import java.util.*;
+import java.util.random.RandomGenerator;
+import java.util.function.ToIntFunction;
 
 public class GamblingRoller {
 
@@ -45,21 +47,42 @@ public class GamblingRoller {
 
     public record GamblingMatch(String name, String matchHex, double deltaE, boolean isFade, Tier tier) {}
 
-    public record RollColor(int rgb, String hexString, String closestName, Tier tier,
+    public record RollColor(int rgb, String hexString, GamblingMatch selectedMatch,
                             List<GamblingMatch> topMatches) {
 
+        public String closestName() {
+            return selectedMatch == null ? "Unknown" : selectedMatch.name();
+        }
+
+        public Tier tier() {
+            return selectedMatch == null ? Tier.UNKNOWN : selectedMatch.tier();
+        }
+
         public int resolveTierColor(long timeMs) {
-            return tier.resolveColor(timeMs);
+            return tier().resolveColor(timeMs);
         }
     }
 
-    private static final List<Item> ARMOR_TYPES = List.of(
+    private static final class ArmorTypes {
+        private static final List<Item> VALUES = List.of(
             Items.LEATHER_HELMET, Items.LEATHER_CHESTPLATE,
             Items.LEATHER_LEGGINGS, Items.LEATHER_BOOTS
-    );
+        );
+    }
 
     private static final Map<Integer, RollColor> ROLL_COLOR_MAP = new HashMap<>();
     private static final double PRIORITY_DELTA_E_WINDOW = 0.75;
+
+    public static ItemStack randomPiece() {
+        return randomPiece(RandomGenerator.getDefault(), null);
+    }
+
+    public static ItemStack randomPiece(RandomGenerator random, Item item) {
+        Item type = item != null ? item : ArmorTypes.VALUES.get(random.nextInt(ArmorTypes.VALUES.size()));
+        ItemStack stack = new ItemStack(type);
+        stack.set(DataComponents.DYED_COLOR, new DyedItemColor(random.nextInt(0x1000000)));
+        return stack;
+    }
 
     public static List<ItemStack> buildRollStrip(int count, int winnerIndex) {
         return buildRollStrip(count, winnerIndex, -1, null);
@@ -72,28 +95,23 @@ public class GamblingRoller {
         List<ItemStack> strip = new ArrayList<>(count);
 
         // Use the winner's item type for ALL slots so the strip is visually consistent
-        Item fixedItem = (winnerItem != null) ? winnerItem : ARMOR_TYPES.get(rand.nextInt(ARMOR_TYPES.size()));
+        Item fixedItem = (winnerItem != null) ? winnerItem : ArmorTypes.VALUES.get(rand.nextInt(ArmorTypes.VALUES.size()));
 
         for (int i = 0; i < count; i++) {
             boolean isWinner = (i == winnerIndex);
-            int rgb;
-            Item item = fixedItem;
-
+            ItemStack stack;
             if (isWinner && winnerRgb >= 0) {
-                rgb = winnerRgb & 0xFFFFFF;
+                stack = new ItemStack(fixedItem);
+                stack.set(DataComponents.DYED_COLOR, new DyedItemColor(winnerRgb & 0xFFFFFF));
             } else {
-                rgb = rand.nextInt(0xFFFFFF + 1);
+                do {
+                    stack = randomPiece(rand, fixedItem);
+                } while (ROLL_COLOR_MAP.containsKey(stack.get(DataComponents.DYED_COLOR).rgb())
+                    || (winnerRgb >= 0 && stack.get(DataComponents.DYED_COLOR).rgb() == (winnerRgb & 0xFFFFFF)));
             }
-
-            while (ROLL_COLOR_MAP.containsKey(rgb)) {
-                rgb = rand.nextInt(0xFFFFFF + 1);
-            }
-
-            RollColor rc = classifyRandomColor(rgb, isWinner);
+            int rgb = stack.get(DataComponents.DYED_COLOR).rgb();
+            RollColor rc = classifyColor(rgb, isWinner);
             ROLL_COLOR_MAP.put(rgb, rc);
-
-            ItemStack stack = new ItemStack(item);
-            stack.set(DataComponents.DYED_COLOR, new DyedItemColor(rgb));
             strip.add(stack);
         }
 
@@ -107,7 +125,7 @@ public class GamblingRoller {
                 if (baitDyed != null) {
                     int baitRgb = baitDyed.rgb() & 0xFFFFFF;
                     RollColor fakeOno = new RollColor(baitRgb, "#" + String.format("%06X", baitRgb),
-                            "???", Tier.ONE_OF_ONE, List.of());
+                            new GamblingMatch("???", "", Double.NaN, false, Tier.ONE_OF_ONE), List.of());
                     ROLL_COLOR_MAP.put(baitRgb, fakeOno);
                 }
             }
@@ -116,45 +134,46 @@ public class GamblingRoller {
         return strip;
     }
 
-    private record MatchCandidate(String name, String hex, double deltaE, boolean isFade) {}
+    record MatchCandidate(String name, String hex, double deltaE, boolean isFade) {}
 
-    private static RollColor classifyRandomColor(int rgb, boolean detailed) {
+    public static RollColor classifyColor(int rgb, boolean detailed) {
+        return classifyColor(rgb, detailed, ColorDatabase.getInstance(), ClothConfig.getInstance());
+    }
+
+    static RollColor classifyColor(int rgb, boolean detailed, ColorDatabase db, ClothConfig config) {
         String hex = String.format("%06X", rgb & 0xFFFFFF);
-        ColorDatabase db = ColorDatabase.getInstance();
-        ClothConfig config = ClothConfig.getInstance();
         ColorMath.LAB itemLab = db.getLabForHex(hex);
 
-        MatchCandidate bestNormal = findBestMatch(itemLab, db.getTargetColors(), false);
+        MatchCandidate bestNormal = findBestMatch(itemLab, db.getTargetColors(), false, db);
 
         MatchCandidate bestFade = null;
         if (config.isFadeDyesEnabled()) {
-            bestFade = findBestMatch(itemLab, db.getFadeDyes(), true);
+            bestFade = findBestMatch(itemLab, db.getFadeDyes(), true, db);
         }
 
-        MatchCandidate chosen = chooseBestCandidate(bestNormal, bestFade);
+        MatchCandidate chosen = chooseBestCandidate(hex, bestNormal, bestFade,
+            config.isShowHighFades(), config::getPriorityIndex);
 
         if (chosen == null) {
-            return new RollColor(rgb, "#" + hex, "Unknown", Tier.UNKNOWN, List.of());
+            return new RollColor(rgb, "#" + hex, null, List.of());
         }
 
         Tier tier = tierFromDeltaE(chosen.deltaE, chosen.isFade);
+        GamblingMatch selected = new GamblingMatch(chosen.name, chosen.hex, chosen.deltaE, chosen.isFade, tier);
 
         List<GamblingMatch> topMatches;
         if (detailed) {
             topMatches = findTopMatches(itemLab, db, config, 3);
         } else {
-            topMatches = List.of(new GamblingMatch(
-                    chosen.name, chosen.hex, chosen.deltaE, chosen.isFade, tier
-            ));
+            topMatches = List.of(selected);
         }
 
-        return new RollColor(rgb, "#" + hex, chosen.name, tier, topMatches);
+        return new RollColor(rgb, "#" + hex, selected, topMatches);
     }
 
     private static MatchCandidate findBestMatch(ColorMath.LAB itemLab,
                                                  Map<String, String> colorMap,
-                                                 boolean isFade) {
-        ColorDatabase db = ColorDatabase.getInstance();
+                                                 boolean isFade, ColorDatabase db) {
         MatchCandidate best = null;
 
         for (Map.Entry<String, String> entry : colorMap.entrySet()) {
@@ -171,10 +190,20 @@ public class GamblingRoller {
         return best;
     }
 
-    private static MatchCandidate chooseBestCandidate(MatchCandidate normal, MatchCandidate fade) {
+    static boolean isFadeMatchVisible(double deltaE, boolean showHighFades) {
+        return showHighFades || deltaE <= 2.0;
+    }
+
+    static MatchCandidate chooseBestCandidate(String itemHex, MatchCandidate normal, MatchCandidate fade,
+                                             boolean showHighFades, ToIntFunction<MatchPriority> priorityIndex) {
+        if (fade != null && !isFadeMatchVisible(fade.deltaE, showHighFades)) fade = null;
         if (normal == null && fade == null) return null;
         if (normal == null) return fade;
         if (fade == null) return normal;
+
+        boolean normalExact = ColorMath.calculateAbsoluteDistance(itemHex, normal.hex) == 0;
+        boolean fadeExact = ColorMath.calculateAbsoluteDistance(itemHex, fade.hex) == 0;
+        if (normalExact != fadeExact) return normalExact ? normal : fade;
 
         Tier normalTier = tierFromDeltaE(normal.deltaE, false);
         Tier fadeTier   = tierFromDeltaE(fade.deltaE, true);
@@ -183,7 +212,7 @@ public class GamblingRoller {
         boolean fadeIsFail   = (fadeTier == Tier.T3 || fadeTier == Tier.UNKNOWN);
 
         if (normalIsFail && fadeIsFail) {
-            return normal.deltaE <= fade.deltaE ? normal : fade;
+            return normal;
         }
         if (normalIsFail) return fade;
         if (fadeIsFail) return normal;
@@ -192,9 +221,8 @@ public class GamblingRoller {
         MatchPriority fadePrio   = tierToMatchPriority(fadeTier);
 
         if (normalPrio != null && fadePrio != null) {
-            ClothConfig config = ClothConfig.getInstance();
-            int normalIdx = config.getPriorityIndex(normalPrio);
-            int fadeIdx   = config.getPriorityIndex(fadePrio);
+            int normalIdx = priorityIndex.applyAsInt(normalPrio);
+            int fadeIdx   = priorityIndex.applyAsInt(fadePrio);
 
             if (normalIdx != fadeIdx) {
                 return normalIdx < fadeIdx ? normal : fade;
@@ -203,9 +231,8 @@ public class GamblingRoller {
 
         if (Math.abs(normal.deltaE - fade.deltaE) <= PRIORITY_DELTA_E_WINDOW) {
             if (normalPrio != null && fadePrio != null) {
-                ClothConfig config = ClothConfig.getInstance();
-                int normalIdx = config.getPriorityIndex(normalPrio);
-                int fadeIdx   = config.getPriorityIndex(fadePrio);
+                int normalIdx = priorityIndex.applyAsInt(normalPrio);
+                int fadeIdx   = priorityIndex.applyAsInt(fadePrio);
                 return normalIdx <= fadeIdx ? normal : fade;
             }
         }
@@ -230,6 +257,7 @@ public class GamblingRoller {
             for (Map.Entry<String, String> entry : db.getFadeDyes().entrySet()) {
                 ColorMath.LAB targetLab = db.getLabForHex(entry.getValue());
                 double deltaE = ColorMath.calculateDeltaEWithLab(itemLab, targetLab);
+                if (!isFadeMatchVisible(deltaE, config.isShowHighFades())) continue;
                 Tier tier = tierFromDeltaE(deltaE, true);
                 all.add(new GamblingMatch(entry.getKey(), entry.getValue(), deltaE, true, tier));
             }
@@ -239,7 +267,7 @@ public class GamblingRoller {
         return all.stream().limit(count).toList();
     }
 
-    private static Tier tierFromDeltaE(double deltaE, boolean isFade) {
+    static Tier tierFromDeltaE(double deltaE, boolean isFade) {
         if (!isFade) {
             if (deltaE < 0.01) return Tier.ONE_OF_ONE;
             if (deltaE <= 1.0)  return Tier.T0;

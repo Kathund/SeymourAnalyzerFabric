@@ -1,6 +1,7 @@
 package schnerry.seymouranalyzer.analyzer;
 
 import schnerry.seymouranalyzer.config.ClothConfig;
+import schnerry.seymouranalyzer.util.StringUtility;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -72,7 +73,7 @@ public class PatternDetector {
             String word = entry.getKey();
             String pattern = entry.getValue().toUpperCase();
 
-            if (matchesPattern(hex, pattern)) {
+            if (StringUtility.containsWordPattern(hex, pattern)) {
                 // Count non-wildcard characters to determine match "specificity"
                 int effectiveLength = 0;
                 for (char c : pattern.toCharArray()) {
@@ -87,64 +88,6 @@ public class PatternDetector {
         }
 
         return longestMatch;
-    }
-
-    /**
-     * Check if hex matches a pattern with wildcard characters:
-     *   X        = any single hex digit (unbound)
-     *   W, Y, Z  = bound wildcards: all occurrences of the same letter must match
-     *              the SAME hex digit within one match attempt
-     *              e.g. ZZ123Z matches 111231 but not 121231
-     * Supports patterns shorter than hex (substring / sliding-window matching)
-     */
-    private boolean matchesPattern(String hex, String pattern) {
-        boolean hasBoundWildcard = pattern.contains("W") || pattern.contains("Y") || pattern.contains("Z");
-        boolean hasUnboundWildcard = pattern.contains("X");
-
-        if (!hasBoundWildcard && !hasUnboundWildcard) {
-            // No wildcards: simple substring check
-            return hex.contains(pattern);
-        }
-
-        int patternLen = pattern.length();
-        for (int startIdx = 0; startIdx + patternLen <= hex.length(); startIdx++) {
-            if (matchesAt(hex, startIdx, pattern)) return true;
-        }
-        return false;
-    }
-
-    /**
-     * Try matching pattern against hex starting at startIdx.
-     * W/Y/Z bindings are local to this single attempt.
-     */
-    private boolean matchesAt(String hex, int startIdx, String pattern) {
-        // Binding map: wildcard char -> captured hex char (null = not yet captured)
-        char wBound = 0, yBound = 0, zBound = 0;
-        boolean wSeen = false, ySeen = false, zSeen = false;
-
-        for (int i = 0; i < pattern.length(); i++) {
-            char p = pattern.charAt(i);
-            char h = hex.charAt(startIdx + i);
-
-            switch (p) {
-                case 'X': break; // always matches
-                case 'W':
-                    if (!wSeen) { wBound = h; wSeen = true; }
-                    else if (h != wBound) return false;
-                    break;
-                case 'Y':
-                    if (!ySeen) { yBound = h; ySeen = true; }
-                    else if (h != yBound) return false;
-                    break;
-                case 'Z':
-                    if (!zSeen) { zBound = h; zSeen = true; }
-                    else if (h != zBound) return false;
-                    break;
-                default:
-                    if (h != p) return false;
-            }
-        }
-        return true;
     }
 
     /**

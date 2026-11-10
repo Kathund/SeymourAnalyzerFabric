@@ -17,9 +17,15 @@ public class ColorAnalyzer {
     private static ColorAnalyzer INSTANCE;
     private static final double PRIORITY_DELTA_E_WINDOW = 0.75;
     private final ColorDatabase colorDatabase;
+    private final ClothConfig config;
 
     private ColorAnalyzer() {
-        this.colorDatabase = ColorDatabase.getInstance();
+        this(ColorDatabase.getInstance(), ClothConfig.getInstance());
+    }
+
+    ColorAnalyzer(ColorDatabase colorDatabase, ClothConfig config) {
+        this.colorDatabase = colorDatabase;
+        this.config = config;
     }
 
     public static ColorAnalyzer getInstance() {
@@ -45,7 +51,6 @@ public class ColorAnalyzer {
      * many fade dye matches, which was causing issues when showHighFades was enabled.
      */
     public AnalysisResult analyzeArmorColor(String hexcode, String pieceName) {
-        ClothConfig config = ClothConfig.getInstance();
         String pieceType = PieceTypeUtil.detectPieceType(pieceName);
 
         // Collect matches from each category separately to prevent one category from crowding out others
@@ -108,13 +113,13 @@ public class ColorAnalyzer {
             .limit(10)
             .toList();
 
-        // Step 3: Separate exact matches (deltaE ~= 0) from regular matches
+        // Step 3: Separate exact target colors from regular matches
         // Exact matches should ALWAYS be prioritized above everything else
         List<ColorMatch> exactMatches = new ArrayList<>();
         List<ColorMatch> regularMatches = new ArrayList<>();
 
         for (ColorMatch match : top10ByDeltaE) {
-            if (match.deltaE < 0.01) { // Exact match (accounting for floating point precision)
+            if (match.absoluteDistance == 0) {
                 exactMatches.add(match);
             } else {
                 regularMatches.add(match);
@@ -138,9 +143,8 @@ public class ColorAnalyzer {
             MatchPriority p1 = getMatchPriority(m1);
             MatchPriority p2 = getMatchPriority(m2);
 
-            ClothConfig clothConfig = ClothConfig.getInstance();
-            int idx1 = clothConfig.getPriorityIndex(p1);
-            int idx2 = clothConfig.getPriorityIndex(p2);
+            int idx1 = config.getPriorityIndex(p1);
+            int idx2 = config.getPriorityIndex(p2);
 
             // If priorities are different, sort by priority (lower index = higher priority)
             if (idx1 != idx2) {
@@ -196,7 +200,7 @@ public class ColorAnalyzer {
      * Guardrails for final selection to reduce false positives where priority pushes a worse match to the top.
      */
     private List<ColorMatch> applySelectionGuards(List<ColorMatch> input) {
-        if (input == null || input.isEmpty()) {
+        if (input == null || input.isEmpty() || input.getFirst().absoluteDistance == 0) {
             return input;
         }
 
@@ -238,7 +242,6 @@ public class ColorAnalyzer {
     private List<ColorMatch> findMatchesInMap(String itemHex, String pieceType,
                                                Map<String, String> colorMap,
                                                boolean isCustom, boolean isFade) {
-        ClothConfig config = ClothConfig.getInstance();
         List<ColorMatch> matches = new ArrayList<>();
         ColorMath.LAB itemLab = colorDatabase.getLabForHex(itemHex);
         boolean needsFakeClassification = config.isPieceSpecificEnabled() || !config.isShowHighFakes();

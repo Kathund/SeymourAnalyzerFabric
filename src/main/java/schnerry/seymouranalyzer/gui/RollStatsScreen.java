@@ -4,8 +4,11 @@ import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.platform.Window;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.network.chat.Component;
 import org.lwjgl.glfw.GLFW;
 import schnerry.seymouranalyzer.gambling.RollStatsManager;
@@ -22,13 +25,18 @@ public class RollStatsScreen extends ModScreen {
     private static final int ROW_HEIGHT = 20;
     private static final int FOOTER_HEIGHT = 40;
 
-    private final List<RollStatsManager.RollRecord> allRolls = RollStatsManager.getInstance().getLastRolls(100);
+    private final List<RollStatsManager.RollRecord> allRolls = RollStatsManager.getInstance().getRolls();
     private final List<RollStatsManager.RollRecord> filteredRolls = new ArrayList<>();
     private int scrollOffset;
+    private boolean draggingScrollbar;
     private long expandedRollTimestamp = -1L;
     private boolean isShiftHeld;
     private ContextMenu contextMenu;
     private SourceFilter sourceFilter = SourceFilter.ALL;
+    private EditBox searchField;
+    private String searchText = "";
+    private RollStatsView.Column sortColumn = RollStatsView.Column.TIME;
+    private boolean sortAscending;
 
     private enum SourceFilter {
         ALL("All"),
@@ -45,9 +53,6 @@ public class RollStatsScreen extends ModScreen {
             return values()[(ordinal() + 1) % values().length];
         }
 
-        private boolean includes(RollStatsManager.Source source) {
-            return this == ALL || name().equals(source.name());
-        }
     }
 
     private static final class ContextMenu {
@@ -85,6 +90,15 @@ public class RollStatsScreen extends ModScreen {
             })
             .bounds(105, 10, 130, 20)
             .build());
+        searchField = new EditBox(this.font, Math.max(245, this.width - 275), 30, 255, 20, Component.literal("Search rolls"));
+        searchField.setMaxLength(100);
+        searchField.setHint(Component.literal("Search name/hex/match/delta/time..."));
+        searchField.setValue(searchText);
+        searchField.setResponder(text -> {
+            searchText = text;
+            filterRolls();
+        });
+        this.addRenderableWidget(searchField);
     }
 
     @Override
@@ -93,34 +107,34 @@ public class RollStatsScreen extends ModScreen {
 
         graphics.centeredText(this.font, "Roll Statistics", this.width / 2, 5, 0xFFFFFFFF);
         graphics.centeredText(this.font, "Total: " + allRolls.size() + " rolls"
-                + (sourceFilter == SourceFilter.ALL ? "" : " (Filtered: " + filteredRolls.size() + ")"),
+                + (sourceFilter == SourceFilter.ALL && searchText.isBlank() ? "" : " (Filtered: " + filteredRolls.size() + ")"),
             this.width / 2, 19, 0xFF888888);
 
         if (filteredRolls.isEmpty()) {
-            graphics.centeredText(this.font, allRolls.isEmpty() ? "No rolls recorded yet." : "No rolls for this source.",
+            graphics.centeredText(this.font, allRolls.isEmpty() ? "No rolls recorded yet." : "No rolls match the current filters.",
                 this.width / 2, this.height / 2, 0xFF888888);
             super.render(graphics, mouseX, mouseY, delta);
             return;
         }
 
-        graphics.text(this.font, "Source", 20, HEADER_Y, 0xFFAAAAAA);
-        graphics.text(this.font, "Name", 100, HEADER_Y, 0xFFAAAAAA);
-        graphics.text(this.font, "Hex", 250, HEADER_Y, 0xFFAAAAAA);
-        graphics.text(this.font, "Match", 350, HEADER_Y, 0xFFAAAAAA);
-        graphics.text(this.font, "Delta E", 570, HEADER_Y, 0xFFAAAAAA);
-        graphics.text(this.font, "Absolute", 650, HEADER_Y, 0xFFAAAAAA);
-        graphics.text(this.font, "Time", 740, HEADER_Y, 0xFFAAAAAA);
+        for (RollStatsView.Column column : RollStatsView.Column.values()) {
+            String arrow = column == sortColumn ? (sortAscending ? " ↓" : " ↑") : "";
+            graphics.text(this.font, column.label + arrow, column.x, HEADER_Y,
+                column == sortColumn ? 0xFFFFFFFF : 0xFFAAAAAA);
+        }
         graphics.fill(20, HEADER_Y + 12, this.width - 20, HEADER_Y + 13, 0xFF646464);
 
         int availableHeight = this.height - START_Y - FOOTER_HEIGHT;
         int maxVisibleRows = Math.max(1, availableHeight / ROW_HEIGHT);
         int endIndex = Math.min(scrollOffset + maxVisibleRows, filteredRolls.size());
         int currentY = START_Y;
+        int lastVisibleIndex = scrollOffset;
 
         for (int index = scrollOffset; index < endIndex && currentY < this.height - FOOTER_HEIGHT; index++) {
             RollStatsManager.RollRecord roll = filteredRolls.get(index);
             drawRollRow(graphics, roll, currentY);
             currentY += getActualRowHeight(roll);
+            lastVisibleIndex = index + 1;
         }
 
         if (filteredRolls.size() > maxVisibleRows) {
@@ -128,7 +142,7 @@ public class RollStatsScreen extends ModScreen {
                 scrollOffset, filteredRolls.size(), maxVisibleRows);
         }
 
-        String footer = "Showing " + (scrollOffset + 1) + "-" + endIndex + " of " + filteredRolls.size();
+        String footer = "Showing " + (scrollOffset + 1) + "-" + lastVisibleIndex + " of " + filteredRolls.size();
         graphics.centeredText(this.font, footer, this.width / 2, this.height - 25, 0xFF888888);
         graphics.centeredText(this.font, "Hold SHIFT over a roll to show its top 3 matches", this.width / 2,
             this.height - 10, 0xFF888888);
@@ -242,6 +256,32 @@ public class RollStatsScreen extends ModScreen {
             return true;
         }
 
+        if (searchField != null && searchField.mouseClicked(click, isOutOfBounds)) {
+            this.setFocused(searchField);
+            return true;
+        }
+        int visibleRows = Math.max(1, (this.height - START_Y - FOOTER_HEIGHT) / ROW_HEIGHT);
+        if (click.button() == 0 && filteredRolls.size() > visibleRows
+                && ScrollbarRenderer.isMouseOverScrollbar(click.x(), click.y(), this.width - 15,
+                    START_Y, visibleRows * ROW_HEIGHT)) {
+            draggingScrollbar = true;
+            updateScrollFromDrag(click.y());
+            return true;
+        }
+        if (click.button() == 0 && click.y() >= HEADER_Y && click.y() <= HEADER_Y + 12) {
+            RollStatsView.Column[] columns = RollStatsView.Column.values();
+            for (int index = 0; index < columns.length; index++) {
+                RollStatsView.Column column = columns[index];
+                int endX = index + 1 < columns.length ? columns[index + 1].x : this.width - 20;
+                if (click.x() >= column.x && click.x() < endX) {
+                    if (sortColumn == column) sortAscending = !sortAscending;
+                    else { sortColumn = column; sortAscending = true; }
+                    filterRolls();
+                    return true;
+                }
+            }
+        }
+
         if (click.button() == 1) {
             RollStatsManager.RollRecord roll = getRollAt(click.y());
             if (roll != null && roll.source == RollStatsManager.Source.VISITOR) {
@@ -273,15 +313,55 @@ public class RollStatsScreen extends ModScreen {
         return true;
     }
 
+    @Override
+    public boolean mouseDragged(MouseButtonEvent click, double deltaX, double deltaY) {
+        if (draggingScrollbar && click.button() == 0) {
+            updateScrollFromDrag(click.y());
+            return true;
+        }
+        return super.mouseDragged(click, deltaX, deltaY);
+    }
+
+    @Override
+    public boolean mouseReleased(MouseButtonEvent click) {
+        if (draggingScrollbar && click.button() == 0) {
+            draggingScrollbar = false;
+            return true;
+        }
+        return super.mouseReleased(click);
+    }
+
+    private void updateScrollFromDrag(double mouseY) {
+        int visibleRows = Math.max(1, (this.height - START_Y - FOOTER_HEIGHT) / ROW_HEIGHT);
+        int offset = ScrollbarRenderer.calculateScrollFromDrag(mouseY, START_Y, visibleRows * ROW_HEIGHT,
+            filteredRolls.size(), visibleRows);
+        scrollOffset = Math.clamp(offset, 0, Math.max(0, filteredRolls.size() - visibleRows));
+    }
+
     private static String truncate(String text, int maxLength) {
         return text.length() > maxLength ? text.substring(0, maxLength - 3) + "..." : text;
     }
 
     private void filterRolls() {
         filteredRolls.clear();
-        allRolls.stream()
-            .filter(roll -> sourceFilter.includes(roll.source))
-            .forEach(filteredRolls::add);
+        RollStatsManager.Source source = sourceFilter == SourceFilter.ALL ? null : RollStatsManager.Source.valueOf(sourceFilter.name());
+        filteredRolls.addAll(RollStatsView.filterAndSort(allRolls, source, searchText, sortColumn, sortAscending));
+        scrollOffset = 0;
+        draggingScrollbar = false;
+        expandedRollTimestamp = -1L;
+        contextMenu = null;
+    }
+
+    @Override
+    public boolean keyPressed(KeyEvent event) {
+        if (searchField != null && searchField.keyPressed(event)) return true;
+        return super.keyPressed(event);
+    }
+
+    @Override
+    public boolean charTyped(CharacterEvent event) {
+        if (searchField != null && searchField.charTyped(event)) return true;
+        return super.charTyped(event);
     }
 
     private static int tierTextColor(String tier) {

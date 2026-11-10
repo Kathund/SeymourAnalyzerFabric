@@ -1,7 +1,8 @@
 package schnerry.seymouranalyzer.util;
 
 import net.minecraft.core.component.DataComponents;
-import net.minecraft.network.chat.ClickEvent;
+import net.minecraft.client.gui.screens.Screen;
+import schnerry.seymouranalyzer.mixin.ContainerScreenAccessor;
 import net.minecraft.world.item.component.DyedItemColor;
 import net.minecraft.world.item.component.CustomData;
 import net.minecraft.world.item.ItemStack;
@@ -20,7 +21,16 @@ public class ItemStackUtils {
         return null;
     }
 
+    public static ItemStack getHoveredStack(Screen screen) {
+        if (screen instanceof ContainerScreenAccessor accessor) {
+            var slot = accessor.seymour$getHoveredSlot();
+            if (slot != null) return slot.getItem();
+        }
+        return ItemStack.EMPTY;
+    }
+
     public static String extractHex(ItemStack stack) {
+        if (stack == null || stack.isEmpty()) return null;
         CustomData customData = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY);
         CompoundTag nbt = customData.copyTag();
 

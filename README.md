@@ -2,17 +2,17 @@
 
 # Seymour Analyzer - Fabric Mod
 
-A Fabric 26.1.2 client-side mod for Hypixel Skyblock that analyzes and tracks dyed leather armor colors in Hypixel Skyblock.
+A Fabric 26.2 client-side mod for Hypixel Skyblock that analyzes and tracks dyed leather armor colors in Hypixel Skyblock.
 
 **License:** GPL-3.0-or-later
 
 ## Features
 
 ✅ **Color Analysis**
-- Analyzes leather armor hex colors using CIEDE76 color difference (Delta E)
+- Analyzes leather armor hex colors using CIE76 color difference (Delta E)
 - Matches against 1000+ target colors from the game
 - Supports fade dyes, custom colors, and normal dyes
-- Tier system (T1, T2, T2+) based on color accuracy
+- Tier system (T0, T1, T2, T3) based on color accuracy
 
 ✅ **Collection Management**
 - Scans chests and tracks all dyed armor pieces
@@ -46,9 +46,9 @@ A Fabric 26.1.2 client-side mod for Hypixel Skyblock that analyzes and tracks dy
 
 ## Installation
 
-1. Make sure you use [Fabric Loader 18.4+](https://fabricmc.net/use/) for Minecraft 1.21.11
-2. Install [Fabric API](https://modrinth.com/mod/fabric-api)
-3. Download the latest SeymourAnalyzer jar from releases
+1. Use Minecraft 26.2, Java 25 or newer, and [Fabric Loader 0.19.3 or newer](https://fabricmc.net/use/).
+2. Install [Fabric API](https://modrinth.com/mod/fabric-api) for Minecraft 26.2 and [Cloth Config](https://modrinth.com/mod/cloth-config) 26.2.155 or newer.
+3. Download a SeymourAnalyzer jar for Minecraft 26.2 from [Modrinth](https://modrinth.com/mod/seymouranalyzer)
 4. Place the jar in your `.minecraft/mods` folder
 5. Launch Minecraft with the Fabric profile
 
@@ -77,7 +77,7 @@ View detailed statistics about your collection:
 
 Shows:
 - **Total pieces** in your collection
-- **By Tier**: T1< (ΔE < 1.0), T1 (1.0-2.0), T2 (2.0-3.0), T3+ (3.0+)
+- **By Tier**: T0 (ΔE ≤ 1.0), T1 (1.0 < ΔE ≤ 2.0), T2 (2.0 < ΔE ≤ 5.0), T3 (ΔE > 5.0)
 - **By Type**: Normal colors, fade dyes, custom colors
 - **Special Features**: Pieces with patterns and word matches
 - **Duplicates**: Unique hex codes with multiple pieces
@@ -142,7 +142,7 @@ The built jar will be in `build/libs/`
 
 ## Ported from ChatTriggers
 
-This mod is a complete Java rewrite of the original ChatTriggers JavaScript module for Minecraft 1.8.9. All features have been ported to work natively with Fabric on 1.21.8 without requiring ChatTriggers.
+This mod is a complete Java rewrite of the original ChatTriggers JavaScript module for Minecraft 1.8.9. All features have been ported to work natively with Fabric on Minecraft 26.2 without requiring ChatTriggers.
 
 ## License
 

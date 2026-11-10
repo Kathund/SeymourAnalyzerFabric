@@ -17,9 +17,12 @@ import java.util.*;
  */
 public class WordMatchesScreen extends ModScreen {
     private List<WordMatchEntry> wordMatches = new ArrayList<>();
+    private final List<WordRow> rows = new ArrayList<>();
+    private long collectionRevision = -1;
     private int scrollOffset = 0;
     private String selectedProfileId;
     private boolean profileDropdownOpen;
+    private final ProfileDropdown profileDropdown = new ProfileDropdown();
 
     // Scrollbar dragging
     private boolean isDraggingScrollbar = false;
@@ -53,6 +56,9 @@ public class WordMatchesScreen extends ModScreen {
     }
 
     private void loadWordMatches() {
+        cachedRows.clear();
+        contextMenu = null;
+        collectionRevision = CollectionManager.getInstance().getRevision();
         Map<String, WordMatchEntry> wordMap = new HashMap<>();
         Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
 
@@ -74,11 +80,26 @@ public class WordMatchesScreen extends ModScreen {
 
         wordMatches = new ArrayList<>(wordMap.values());
         wordMatches.sort(Comparator.comparing(e -> e.word));
+        rows.clear();
+        for (WordMatchEntry entry : wordMatches) {
+            for (int i = 0; i < entry.pieces.size(); i++) {
+                WordRow row = new WordRow();
+                row.word = entry.word;
+                row.piece = entry.pieces.get(i);
+                row.isFirst = (i == 0);
+                rows.add(row);
+            }
+        }
+    }
+
+    private ScrollbarRenderer.Viewport viewport() {
+        return ScrollbarRenderer.viewport(this.height, 75, 35, 20);
     }
 
     @Override
     protected void init() {
         super.init();
+        cachedRows.clear();
 
         // Back button
         Button backBtn = Button.builder(Component.literal("← Back to Database"), button -> {
@@ -92,6 +113,7 @@ public class WordMatchesScreen extends ModScreen {
             Component.literal("Profile: " + SkyBlockProfileTracker.getProfileLabel(selectedProfileId)),
             button -> {
                 profileDropdownOpen = !profileDropdownOpen;
+                if (profileDropdownOpen) profileDropdown.reset();
                 this.rebuildWidgets();
             })
             .bounds(175, 10, 145, 20)
@@ -108,7 +130,7 @@ public class WordMatchesScreen extends ModScreen {
 
     private void addProfileDropdownOptions() {
         if (!profileDropdownOpen) return;
-        for (Button option : ProfileDropdown.createOptions(175, 30, 145, selectedProfileId, profileId -> {
+        for (Button option : profileDropdown.createOptions(this.width, this.height, 175, 10, 145, 20, selectedProfileId, profileId -> {
             selectedProfileId = profileId;
             profileDropdownOpen = false;
             scrollOffset = 0;
@@ -122,13 +144,14 @@ public class WordMatchesScreen extends ModScreen {
 
     @Override
     public void render(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, float delta) {
+        if (collectionRevision != CollectionManager.getInstance().getRevision()) loadWordMatches();
         // Don't fill background - let text render properly
 
         // Title
         guiGraphics.centeredText(this.font, "§l§nWord Matches", this.width / 2, 10, 0xFFFFFFFF);
 
         // Count
-        int totalPieces = wordMatches.stream().mapToInt(e -> e.pieces.size()).sum();
+        int totalPieces = rows.size();
         String info = "§7Found §e" + wordMatches.size() + " §7words with §e" + totalPieces + " §7pieces total";
         guiGraphics.centeredText(this.font, info, this.width / 2, 30, 0xFFFFFFFF);
 
@@ -146,7 +169,7 @@ public class WordMatchesScreen extends ModScreen {
 
         super.render(guiGraphics, mouseX, mouseY, delta);
         if (profileDropdownOpen) {
-            ProfileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 175, 10, 145, 20, selectedProfileId);
+            profileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 175, 10, 145, 20, selectedProfileId);
         }
     }
 
@@ -181,19 +204,8 @@ public class WordMatchesScreen extends ModScreen {
         // Separator
         guiGraphics.fill(20, startY + 12, this.width - 20, startY + 13, 0xFF555555);
 
-        // Build flat list of rows
-        List<WordRow> rows = new ArrayList<>();
-        for (WordMatchEntry entry : wordMatches) {
-            for (int i = 0; i < entry.pieces.size(); i++) {
-                WordRow row = new WordRow();
-                row.word = entry.word;
-                row.piece = entry.pieces.get(i);
-                row.isFirst = (i == 0);
-                rows.add(row);
-            }
-        }
-
-        int maxVisible = (this.height - 100) / rowHeight;
+        scrollOffset = viewport().clampOffset(scrollOffset, rows.size());
+        int maxVisible = viewport().visibleItems();
         int endIndex = Math.min(scrollOffset + maxVisible, rows.size());
 
         // Cache visible rows for click handling
@@ -201,7 +213,7 @@ public class WordMatchesScreen extends ModScreen {
 
         for (int i = scrollOffset; i < endIndex; i++) {
             WordRow row = rows.get(i);
-            int y = startY + 20 + ((i - scrollOffset) * rowHeight);
+            int y = viewport().rowY(i, scrollOffset);
             row.clickY = y;
             row.clickHeight = rowHeight;
             cachedRows.add(row);
@@ -209,10 +221,10 @@ public class WordMatchesScreen extends ModScreen {
         }
 
         // Draw scrollbar if needed
-        if (rows.size() > maxVisible) {
+        if (maxVisible > 0 && rows.size() > maxVisible) {
             int scrollbarX = this.width - 15;
-            int scrollbarY = startY + 20;
-            int scrollbarHeight = maxVisible * rowHeight;
+            int scrollbarY = viewport().top();
+            int scrollbarHeight = viewport().height();
             ScrollbarRenderer.renderVerticalScrollbar(guiGraphics, scrollbarX, scrollbarY, scrollbarHeight,
                 scrollOffset, rows.size(), maxVisible);
         }
@@ -260,9 +272,15 @@ public class WordMatchesScreen extends ModScreen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        if (profileDropdownOpen) {
+            profileDropdown.scroll(verticalAmount, this.width, this.height, 175, 10, 145, 20);
+            this.rebuildWidgets();
+            return true;
+        }
+        cachedRows.clear();
         // Count total rows
-        int totalRows = wordMatches.stream().mapToInt(e -> e.pieces.size()).sum();
-        int maxScroll = Math.max(0, totalRows - 20);
+        int totalRows = rows.size();
+        int maxScroll = viewport().maxScroll(totalRows);
 
         if (verticalAmount > 0) {
             scrollOffset = Math.max(0, scrollOffset - 1);
@@ -275,15 +293,17 @@ public class WordMatchesScreen extends ModScreen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent click, double deltaX, double deltaY) {
+        if (profileDropdownOpen) return true;
         if (isDraggingScrollbar && click.button() == 0) {
-            int totalRows = wordMatches.stream().mapToInt(e -> e.pieces.size()).sum();
-            int maxVisible = (this.height - 100) / 20;
+            cachedRows.clear();
+            int totalRows = rows.size();
+            int maxVisible = viewport().visibleItems();
             int startY = 55;
             int rowHeight = 20;
-            int scrollbarY = startY + 20;
-            int scrollbarHeight = maxVisible * rowHeight;
+            int scrollbarY = viewport().top();
+            int scrollbarHeight = viewport().height();
 
-            int maxScroll = Math.max(0, totalRows - maxVisible);
+            int maxScroll = viewport().maxScroll(totalRows);
             scrollOffset = ScrollbarRenderer.calculateScrollFromDrag(click.y(), scrollbarY, scrollbarHeight,
                 totalRows, maxVisible);
             scrollOffset = Math.clamp(scrollOffset, 0, maxScroll);
@@ -311,7 +331,7 @@ public class WordMatchesScreen extends ModScreen {
 
         if (profileDropdownOpen) {
             if (button == 0) {
-                ProfileDropdown.getSelectedOption(mouseX, mouseY, 175, 10, 145, 20).ifPresent(profileId -> {
+                profileDropdown.getSelectedOption(mouseX, mouseY, this.width, this.height, 175, 10, 145, 20).ifPresent(profileId -> {
                     selectedProfileId = profileId;
                     scrollOffset = 0;
                     contextMenu = null;
@@ -332,19 +352,20 @@ public class WordMatchesScreen extends ModScreen {
 
         // Check scrollbar click (left click only)
         if (button == 0) {
-            int totalRows = wordMatches.stream().mapToInt(e -> e.pieces.size()).sum();
-            int maxVisible = (this.height - 100) / 20;
+            int totalRows = rows.size();
+            int maxVisible = viewport().visibleItems();
 
-            if (totalRows > maxVisible) {
+            if (maxVisible > 0 && totalRows > maxVisible) {
                 int startY = 55;
                 int rowHeight = 20;
                 int scrollbarX = this.width - 15;
-                int scrollbarY = startY + 20;
-                int scrollbarHeight = maxVisible * rowHeight;
+                int scrollbarY = viewport().top();
+                int scrollbarHeight = viewport().height();
 
                 if (ScrollbarRenderer.isMouseOverScrollbar(mouseX, mouseY, scrollbarX, scrollbarY, scrollbarHeight)) {
                     isDraggingScrollbar = true;
-                    int maxScroll = Math.max(0, totalRows - maxVisible);
+                    cachedRows.clear();
+                    int maxScroll = viewport().maxScroll(totalRows);
                     scrollOffset = ScrollbarRenderer.calculateScrollFromDrag(mouseY, scrollbarY, scrollbarHeight,
                         totalRows, maxVisible);
                     scrollOffset = Math.clamp(scrollOffset, 0, maxScroll);
@@ -354,9 +375,10 @@ public class WordMatchesScreen extends ModScreen {
         }
 
         // Right click on rows opens guiGraphics menu
-        if (button == 1) {
+        if (button == 1 && viewport().indexAt(mouseY, scrollOffset,
+                rows.size()) >= 0) {
             for (WordRow row : cachedRows) {
-                if (mouseY >= row.clickY && mouseY <= row.clickY + row.clickHeight) {
+                if (mouseY >= row.clickY && mouseY < row.clickY + row.clickHeight) {
                     showContextMenu(row, (int) mouseX, (int) mouseY);
                     return true;
                 }

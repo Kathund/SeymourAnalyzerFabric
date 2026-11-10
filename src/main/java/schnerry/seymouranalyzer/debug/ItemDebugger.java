@@ -17,7 +17,7 @@ import java.util.Set;
 
 /**
  * Debug utility to log ALL item data (NBT, components, everything) to console
- * Activated by /seymour debug command
+ * Activated by /seymour debug item
  */
 public class ItemDebugger {
     private static ItemDebugger instance;
@@ -218,40 +218,14 @@ public class ItemDebugger {
     }
 
     public void copyCurrentPieceHexToClipboard() {
-        if (!enabled) return;
-
-        try {
-            Minecraft client = Minecraft.getInstance();
-            if (client.gui.screen() instanceof AbstractContainerScreen<?>) {
-                ItemStack stack = InfoBoxRenderer.getInstance().getLastHoveredStack();
-
-                if (stack != null && !stack.isEmpty()) {
-                    CustomData customData = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY);
-                    CompoundTag nbt = customData.copyTag();
-                    String hex = String.valueOf(nbt.getString("SeymourHex"));
-                    if (!hex.isEmpty()) {
-                        // Copy to clipboard
-                        client.keyboardHandler.setClipboard(hex);
-                        client.player.sendSystemMessage(
-                            Component.literal("§a[Seymour] §7Copied piece hex to clipboard: §e" + hex)
-                        );
-                    } else {
-                        client.player.sendSystemMessage(
-                            Component.literal("§a[Seymour] §cNo piece hex found in hovered item.")
-                        );
-                    }
-                } else {
-                    client.player.sendSystemMessage(
-                        Component.literal("§a[Seymour] §cNo item hovered! Open an inventory and hover over an item first.")
-                    );
-                }
-            } else {
-                client.player.sendSystemMessage(
-                    Component.literal("§a[Seymour] §cOpen an inventory screen first, then hover over an item and press the key.")
-                );
-            }
-        } catch (Exception e) {
-            SeymourAnalyzer.LOGGER.error("§a[Seymour] Error copying piece hex", e);
+        Minecraft client = Minecraft.getInstance();
+        String hex = schnerry.seymouranalyzer.util.ItemStackUtils.extractHex(
+            schnerry.seymouranalyzer.util.ItemStackUtils.getHoveredStack(client.gui.screen()));
+        if (hex != null) client.keyboardHandler.setClipboard(hex);
+        if (client.player != null) {
+            client.player.sendSystemMessage(Component.literal(hex == null
+                ? "§a[Seymour] §cNo colored item hovered."
+                : "§a[Seymour] §7Copied piece hex to clipboard: §e" + hex));
         }
     }
 }

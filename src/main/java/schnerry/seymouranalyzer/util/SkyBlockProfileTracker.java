@@ -1,11 +1,14 @@
 package schnerry.seymouranalyzer.util;
 
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import schnerry.seymouranalyzer.SeymourAnalyzer;
 import schnerry.seymouranalyzer.config.ClothConfig;
 
+import java.time.Instant;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -23,7 +26,13 @@ public final class SkyBlockProfileTracker {
     private static String activeProfileName;
     private static String activeProfileId;
     private static String pendingProfileName;
+    private static String pendingProfileMessage;
+    private static Instant pendingProfileReceivedAt;
+    private static ProfileDetection lastProfileDetection;
     private static boolean registered;
+
+    public record ProfileDetection(String profileId, String profileName, String nameMessage,
+                                   Instant nameReceivedAt, String switchMessage, Instant switchedAt) {}
 
     private SkyBlockProfileTracker() {
     }
@@ -32,31 +41,54 @@ public final class SkyBlockProfileTracker {
         if (registered) return;
         registered = true;
 
-        ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
-            if (overlay) return;
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> reset());
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> reset());
+        ClientReceiveMessageEvents.GAME.register((message, overlay) ->
+            handleMessage(message.getString(), overlay, Instant.now(),
+                (profileId, profileName) -> ClothConfig.getInstance().putProfile(profileId, profileName)));
+    }
 
-            String text = StringUtility.removeFormatting(message.getString()).trim();
-            Matcher nameMatcher = PROFILE_NAME_PATTERN.matcher(text);
-            if (nameMatcher.matches()) {
-                pendingProfileName = nameMatcher.group(1).trim();
-                return;
-            }
+    static void handleMessage(String message, boolean overlay, Instant receivedAt,
+                              BiConsumer<String, String> persistProfile) {
+        if (overlay) return;
 
-            Matcher idMatcher = PROFILE_ID_PATTERN.matcher(text);
-            if (idMatcher.matches()) {
-                if (pendingProfileName != null && !pendingProfileName.isBlank()) {
-                    activeProfileId = idMatcher.group(1).toLowerCase();
-                    activeProfileName = pendingProfileName;
-                    ClothConfig.getInstance().putProfile(activeProfileId, pendingProfileName);
-                    pendingProfileName = null;
-                } else {
-                    SeymourAnalyzer.LOGGER.warn(
-                        "Ignored SkyBlock profile ID {} because no matching profile-name message was received",
-                        idMatcher.group(1)
-                    );
-                }
+        String text = StringUtility.removeFormatting(message).trim();
+        Matcher nameMatcher = PROFILE_NAME_PATTERN.matcher(text);
+        if (nameMatcher.matches()) {
+            reset();
+            pendingProfileName = nameMatcher.group(1).trim();
+            pendingProfileMessage = text;
+            pendingProfileReceivedAt = receivedAt;
+            return;
+        }
+
+        Matcher idMatcher = PROFILE_ID_PATTERN.matcher(text);
+        if (idMatcher.matches()) {
+            if (pendingProfileName != null && !pendingProfileName.isBlank()) {
+                activeProfileId = idMatcher.group(1).toLowerCase();
+                activeProfileName = pendingProfileName;
+                persistProfile.accept(activeProfileId, pendingProfileName);
+                lastProfileDetection = new ProfileDetection(activeProfileId, activeProfileName,
+                    pendingProfileMessage, pendingProfileReceivedAt, text, receivedAt);
+                pendingProfileName = null;
+                pendingProfileMessage = null;
+                pendingProfileReceivedAt = null;
+            } else {
+                SeymourAnalyzer.LOGGER.warn(
+                    "Ignored SkyBlock profile ID {} because no matching profile-name message was received",
+                    idMatcher.group(1)
+                );
             }
-        });
+        }
+    }
+
+    public static void reset() {
+        activeProfileName = null;
+        activeProfileId = null;
+        pendingProfileName = null;
+        pendingProfileMessage = null;
+        pendingProfileReceivedAt = null;
+        lastProfileDetection = null;
     }
 
     public static Optional<String> getActiveProfileName() {
@@ -65,6 +97,14 @@ public final class SkyBlockProfileTracker {
 
     public static Optional<String> getActiveProfileId() {
         return Optional.ofNullable(activeProfileId);
+    }
+
+    public static Optional<ProfileDetection> getLastProfileDetection() {
+        return Optional.ofNullable(lastProfileDetection);
+    }
+
+    public static Optional<String> getPendingProfileName() {
+        return Optional.ofNullable(pendingProfileName);
     }
 
     public static boolean hasActiveProfile() {

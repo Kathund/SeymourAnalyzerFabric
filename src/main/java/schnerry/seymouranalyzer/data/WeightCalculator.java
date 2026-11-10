@@ -5,11 +5,13 @@ import schnerry.seymouranalyzer.SeymourAnalyzer;
 import schnerry.seymouranalyzer.analyzer.ColorSlotValidity;
 import schnerry.seymouranalyzer.util.ColorMath;
 import schnerry.seymouranalyzer.util.PieceTypeUtil;
+import schnerry.seymouranalyzer.util.StringUtility;
 
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.regex.Pattern;
@@ -37,6 +39,7 @@ public final class WeightCalculator {
     private record ColorCandidate(String name, String hex, boolean fade, ColorMath.LAB lab) {}
 
     public static Result calculate(Collection<ArmorPiece> collection, Consumer<Progress> progress) {
+        checkCancelled();
         progress.accept(new Progress("Loading workbook rules", 5));
         Rules loaded = rules();
         List<ArmorPiece> pieces = collection.stream().filter(WeightCalculator::validPiece).toList();
@@ -47,6 +50,7 @@ public final class WeightCalculator {
         double baseTotal = 0;
         progress.accept(new Progress("Applying one base rule per piece", 10));
         for (int index = 0; index < pieces.size(); index++) {
+            checkCancelled();
             ArmorPiece piece = pieces.get(index);
             ScoredMatch scored = bestMatch(piece, loaded.baseRules, ruleCache, colorCandidates);
             Match match = scored.match;
@@ -72,17 +76,24 @@ public final class WeightCalculator {
         double bonusTotal = contributions.stream().filter(contribution -> contribution.detail.equals("Piece bonus"))
             .mapToDouble(Breakdown::weight).sum();
         progress.accept(new Progress("Applying exact-hex duplicate bonuses", 45));
+        checkCancelled();
         bonusTotal += addDuplicateBonuses(weighted, contributions);
         progress.accept(new Progress("Calculating Best Sets", 47));
         bonusTotal += addBestSetBonuses(pieces, contributions,
             value -> progress.accept(new Progress("Calculating Best Sets", 47 + value * 23 / 100)));
         progress.accept(new Progress("Calculating checklist categories", 70));
+        checkCancelled();
         bonusTotal += addChecklistBonuses(pieces, contributions, progress);
         List<Breakdown> breakdowns = summarizeContributions(contributions);
         List<UnlistedMatch> unlistedMatches = summarizeUnlistedMatches(weighted);
+        checkCancelled();
         progress.accept(new Progress("Calculation complete", 100));
         return new Result(List.copyOf(weighted), breakdowns, baseTotal, bonusTotal, baseTotal + bonusTotal, unlistedMatches,
             "Rules were generated from Weight System.xlsx comments. Unlisted workbook cases use a zero-weight deterministic fallback.");
+    }
+
+    private static void checkCancelled() {
+        if (Thread.currentThread().isInterrupted()) throw new CancellationException();
     }
 
     private static boolean validPiece(ArmorPiece piece) {
@@ -232,19 +243,10 @@ public final class WeightCalculator {
         if (max >= 5) bonuses.add(new Bonus(largestRun >= 5 ? "Quintuples (In a row)" : "Quintuples (Not in a row)", largestRun >= 5 ? 30 : 10));
         if (hex.matches("(.)\\1\\1(.)\\2\\2")) bonuses.add(new Bonus("AAABBB", 50));
         if (hex.matches("(.)(.)\\1\\2\\1\\2")) bonuses.add(new Bonus("ABABAB", 50));
-        for (WordBonus word : rules().wordBonuses) if (wordMatches(hex, word.word)) {
+        for (WordBonus word : rules().wordBonuses) if (StringUtility.containsWordPattern(hex, word.word.toUpperCase())) {
             bonuses.add(new Bonus(word.word.length() + " letter word: " + word.word, word.weight));
         }
         return bonuses;
-    }
-    private static boolean wordMatches(String hex, String rawPattern) {
-        String pattern = rawPattern.toUpperCase();
-        for (int start = 0; start + pattern.length() <= hex.length(); start++) {
-            Map<Character, Character> bound = new HashMap<>(); boolean good = true;
-            for (int i = 0; i < pattern.length(); i++) { char p = pattern.charAt(i), h = hex.charAt(start + i);
-                if (p == 'X') continue; if (p == 'W' || p == 'Y' || p == 'Z') { if (bound.putIfAbsent(p, h) != null && bound.get(p) != h) good = false; } else if (p != h) good = false;
-            } if (good) return true;
-        } return false;
     }
 
     private static double addDuplicateBonuses(List<PieceWeight> pieces, List<Breakdown> out) {
@@ -261,6 +263,7 @@ public final class WeightCalculator {
     private static double addBestSetBonuses(List<ArmorPiece> pieces, List<Breakdown> out, IntConsumer progress) {
         double total = 0;
         for (BestSetCalculator.SetScore set : BestSetCalculator.findUnderTwoSets(pieces, progress)) {
+            checkCancelled();
             total += 1; out.add(new Breakdown("Best Set", 1, String.format("avg ΔE %.2f", set.averageDeltaE()), ContributionType.COLLECTION_BONUS));
             double abs = set.averageAbsoluteDistance();
             if (abs <= 3) { total += 5; out.add(new Breakdown("Best Set & 3 Abs", 5, "avg Abs " + String.format("%.2f", abs), ContributionType.COLLECTION_BONUS)); }
@@ -276,6 +279,7 @@ public final class WeightCalculator {
         double total = 0;
         int categoryIndex = 0;
         for (Map.Entry<String, List<ChecklistTarget>> category : categories.entrySet()) {
+            checkCancelled();
             List<ChecklistTarget> targets = category.getValue(); if (targets.isEmpty()) continue;
             int t2 = maximumMatches(targets, pieceIndex, 5);
             int t1 = maximumMatches(targets, pieceIndex, 2);
@@ -288,11 +292,10 @@ public final class WeightCalculator {
             progress.accept(new Progress("Calculating checklist categories", 70 + categoryIndex * 30 / Math.max(1, categories.size())));
         } return total;
     }
-    private record ChecklistTarget(String id, String hex, String type) {}
-    private record ChecklistCandidate(ChecklistTarget target, ArmorPiece piece, double deltaE) {}
+    record ChecklistTarget(String id, String hex, String type) {}
     private record LabCell(int lightness, int a, int b) {}
 
-    private static final class ChecklistPieceIndex {
+    static final class ChecklistPieceIndex {
         private static final double CELL_SIZE = 5.0;
         private final Map<String, Map<LabCell, List<ArmorPiece>>> piecesByTypeAndCell;
 
@@ -300,9 +303,10 @@ public final class WeightCalculator {
             this.piecesByTypeAndCell = piecesByTypeAndCell;
         }
 
-        private static ChecklistPieceIndex create(List<ArmorPiece> pieces) {
+        static ChecklistPieceIndex create(List<ArmorPiece> pieces) {
             Map<String, Map<LabCell, List<ArmorPiece>>> indexed = new HashMap<>();
             for (ArmorPiece piece : pieces) {
+                checkCancelled();
                 String type = PieceTypeUtil.detectPieceType(piece.getPieceName());
                 if (type == null) continue;
                 indexed.computeIfAbsent(type, ignored -> new HashMap<>())
@@ -334,26 +338,18 @@ public final class WeightCalculator {
         }
     }
 
-    private static int maximumMatches(List<ChecklistTarget> targets, ChecklistPieceIndex pieceIndex, double limit) {
-        List<ChecklistCandidate> candidates = new ArrayList<>();
-        for (ChecklistTarget target : targets) {
+    static int maximumMatches(List<ChecklistTarget> targets, ChecklistPieceIndex pieceIndex, double limit) {
+        List<ChecklistMatcher.Candidate> candidates = new ArrayList<>();
+        for (int index = 0; index < targets.size(); index++) {
+            checkCancelled();
+            ChecklistTarget target = targets.get(index);
             ColorMath.LAB targetLab = ColorMath.hexToLab(target.hex);
             for (ArmorPiece piece : pieceIndex.nearby(target.type, targetLab)) {
                 double deltaE = ColorMath.calculateDeltaEWithLab(targetLab, ColorMath.hexToLab(piece.getHexcode()));
-                if (deltaE <= limit) candidates.add(new ChecklistCandidate(target, piece, deltaE));
+                if (deltaE <= limit) candidates.add(new ChecklistMatcher.Candidate(index, pieceId(piece), piece, deltaE));
             }
         }
-        candidates.sort(Comparator.comparingDouble(ChecklistCandidate::deltaE));
-        Set<String> usedPieces = new HashSet<>();
-        Set<String> assignedTargets = new HashSet<>();
-        for (ChecklistCandidate candidate : candidates) {
-            String candidateId = pieceId(candidate.piece);
-            if (!usedPieces.contains(candidateId) && !assignedTargets.contains(candidate.target.id)) {
-                usedPieces.add(candidateId);
-                assignedTargets.add(candidate.target.id);
-            }
-        }
-        return assignedTargets.size();
+        return ChecklistMatcher.assignTargets(targets.size(), candidates).size();
     }
 
     private static final class ChecklistTargets {

@@ -5,7 +5,11 @@
 	"mixins": [
 	],
 	"client": [
+		"ChatComponentAccessor",
+		"ContainerScreenAccessor",
 		"DebugRendererMixin",
+		"GamblingHandMixin",
+		"GamblingHudMixin",
 		"HandledScreenMixin",
 		"MultiPlayerGameModeMixin",
 		"TooltipColorMixin"

@@ -14,6 +14,7 @@ import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import schnerry.seymouranalyzer.config.ClothConfig;
+import schnerry.seymouranalyzer.render.TooltipHexFormatter;
 
 import java.util.List;
 import java.util.Optional;
@@ -33,7 +34,7 @@ public class TooltipColorMixin {
                 String text = line.getString();
 
                 // Find our hex line by content pattern
-                if (text.startsWith("Hex: #") && text.length() >= 12) {
+                if (text.startsWith("Hex: #")) {
                     Component rebuilt = seymour$rebuildHexLine(text);
                     if (rebuilt != null) {
                         tooltipLines.set(i, rebuilt);
@@ -49,13 +50,9 @@ public class TooltipColorMixin {
     private static Component seymour$rebuildHexLine(String fullText) {
         boolean useColor = ClothConfig.getInstance().isColoredHexText();
 
-        // Extract hex code (6 chars after first #)
-        int hashIdx = fullText.indexOf('#');
-        if (hashIdx < 0 || hashIdx + 7 > fullText.length()) return null;
-        String hex = fullText.substring(hashIdx + 1, hashIdx + 7);
-
-        // Validate hex
-        if (!hex.matches("[0-9A-Fa-f]{6}")) return null;
+        boolean hideLeadingZeros = ClothConfig.getInstance().isHideLeadingTooltipZeros();
+        String hex = TooltipHexFormatter.readHexLine(fullText);
+        if (hex == null) return null;
 
         int rgb;
         try {
@@ -67,7 +64,7 @@ public class TooltipColorMixin {
         MutableComponent label = Component.literal("Hex: ");
         label.setStyle(Style.EMPTY.withColor(TextColor.fromRgb(0xA8A8A8)).withItalic(false));
 
-        MutableComponent value = Component.literal("#" + hex);
+        MutableComponent value = Component.literal("#" + TooltipHexFormatter.format(hex, hideLeadingZeros));
         value.setStyle(Style.EMPTY.withColor(TextColor.fromRgb(useColor ? rgb : 0xFFFFFF)).withItalic(false));
 
         MutableComponent result = Component.empty().append(label).append(value);
@@ -76,7 +73,8 @@ public class TooltipColorMixin {
         if (fullText.contains("[DYED")) {
             int dyedIdx = fullText.indexOf(" [DYED");
             if (dyedIdx >= 0) {
-                MutableComponent warn = Component.literal(fullText.substring(dyedIdx));
+                MutableComponent warn = Component.literal(TooltipHexFormatter.formatHexesInText(
+                    fullText.substring(dyedIdx), hideLeadingZeros));
                 warn.setStyle(Style.EMPTY.withColor(TextColor.fromRgb(0xFF5555)).withItalic(false).withBold(true));
                 result.append(warn);
             }

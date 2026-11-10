@@ -105,13 +105,14 @@ public class HexTooltipRenderer {
         // Parse hex to RGB for coloring the text
         int rgb = hexToRgb(displayHex);
         boolean useColor = ClothConfig.getInstance().isColoredHexText();
+        boolean hideLeadingZeros = ClothConfig.getInstance().isHideLeadingTooltipZeros();
 
         // Build the first line: "Hex: #XXXXXX"
         // Colors are re-applied at render time by TooltipColorMixin to bypass tooltip caching
         MutableComponent hexLabel = Component.literal("Hex: ");
         hexLabel.setStyle(Style.EMPTY.withColor(TextColor.fromRgb(0xA8A8A8)).withItalic(false));
 
-        MutableComponent hexValue = Component.literal("#" + displayHex);
+        MutableComponent hexValue = Component.literal("#" + TooltipHexFormatter.format(displayHex, hideLeadingZeros));
         if (useColor) {
             hexValue.setStyle(Style.EMPTY.withColor(TextColor.fromRgb(rgb)).withItalic(false));
         } else {
@@ -122,7 +123,8 @@ public class HexTooltipRenderer {
 
         // If item has been dyed, add a big red warning with the original hex
         if (dyeInfo.isDyed) {
-            MutableComponent dyedWarning = Component.literal(" [DYED - Original: #" + dyeInfo.originalHex + "]");
+            MutableComponent dyedWarning = Component.literal(" [DYED - Original: #"
+                + TooltipHexFormatter.format(dyeInfo.originalHex, hideLeadingZeros) + "]");
             dyedWarning.setStyle(Style.EMPTY.withColor(TextColor.fromRgb(0xFF5555)).withItalic(false).withBold(true));
             hexText.append(dyedWarning);
         }
@@ -212,7 +214,7 @@ public class HexTooltipRenderer {
 
                         MutableComponent nameComp = Component.literal(paddedName);
                         nameComp.setStyle(Style.EMPTY.withColor(TextColor.fromRgb(0xFFFFFF)).withItalic(false));
-                        MutableComponent hexComp = Component.literal("#" + match.hexcode());
+                        MutableComponent hexComp = Component.literal("#" + TooltipHexFormatter.format(match.hexcode(), hideLeadingZeros));
                         hexComp.setStyle(Style.EMPTY.withColor(TextColor.fromRgb(matchRgb)).withItalic(false));
                         MutableComponent dEComp = Component.literal("ΔE:" + String.format("%.2f", match.deltaE()));
                         dEComp.setStyle(Style.EMPTY.withColor(TextColor.fromRgb(tierColor)).withItalic(false));

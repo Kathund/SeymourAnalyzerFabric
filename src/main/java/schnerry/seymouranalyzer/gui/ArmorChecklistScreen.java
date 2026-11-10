@@ -1,9 +1,5 @@
 package schnerry.seymouranalyzer.gui;
 
-import com.google.gson.Gson;
-import com.google.gson.JsonArray;
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
 import lombok.Setter;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.screens.Screen;
@@ -14,15 +10,14 @@ import schnerry.seymouranalyzer.SeymourAnalyzer;
 import schnerry.seymouranalyzer.config.ClothConfig;
 import schnerry.seymouranalyzer.data.ArmorPiece;
 import schnerry.seymouranalyzer.data.ChecklistCache;
+import schnerry.seymouranalyzer.data.ChecklistCatalog;
+import schnerry.seymouranalyzer.data.ChecklistCacheGenerator;
 import schnerry.seymouranalyzer.data.ChecklistMatcher;
 import schnerry.seymouranalyzer.data.CollectionManager;
 import schnerry.seymouranalyzer.util.ColorMath;
 import schnerry.seymouranalyzer.util.PieceTypeUtil;
 import schnerry.seymouranalyzer.util.SkyBlockProfileTracker;
 
-import java.io.InputStream;
-import java.io.InputStreamReader;
-import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
@@ -34,6 +29,10 @@ public class ArmorChecklistScreen extends ModScreen {
     private final List<String> normalPageOrder = new ArrayList<>();
     private final List<String> fadeDyePageOrder = new ArrayList<>();
     private List<String> pageOrder = new ArrayList<>();
+    private record PageCacheKey(boolean fadeDyeMode, String profileId, String category,
+                                List<ChecklistMatcher.Stage> stages) {}
+    private final Map<PageCacheKey, ChecklistCache.CategoryCache> pageCache = new HashMap<>();
+    private long pageCacheRevision = -1;
     private int currentPage = 0;
     private int scrollOffset = 0;
     private static final int ROW_HEIGHT = 30;
@@ -45,6 +44,7 @@ public class ArmorChecklistScreen extends ModScreen {
     private boolean pieceToPieceMode = false;
     private String selectedProfileId = SkyBlockProfileTracker.ALL_PROFILES;
     private boolean profileDropdownOpen;
+    private final ProfileDropdown profileDropdown = new ProfileDropdown();
 
     // Scrollbar dragging
     private boolean isDraggingScrollbar = false;
@@ -85,25 +85,12 @@ public class ArmorChecklistScreen extends ModScreen {
         super(Component.literal("Armor Set Checklist"), parent);
         loadChecklistData();
 
-        // Check if cache needs invalidation (collection size changed)
-        ChecklistCache cache = ChecklistCache.getInstance();
-        Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
-        if (!SkyBlockProfileTracker.ALL_PROFILES.equals(selectedProfileId)) {
-            collection = collection.entrySet().stream()
-                .filter(entry -> selectedProfileId.equals(entry.getValue().getProfileId()))
-                .collect(java.util.stream.Collectors.toMap(
-                    Map.Entry::getKey,
-                    Map.Entry::getValue
-                ));
-        }
-        cache.checkAndInvalidate(collection.size());
-
         // Restore pinned page/mode before calculating matches
         if (rememberPage) {
             fadeDyeMode = savedFadeDyeMode;
             pageOrder = fadeDyeMode ? fadeDyePageOrder : normalPageOrder;
             // Clamp saved page to valid range
-            currentPage = Math.clamp(savedPage, 0, pageOrder.size() - 1);
+            currentPage = Math.clamp(savedPage, 0, Math.max(0, pageOrder.size() - 1));
             scrollOffset = savedChecklistScroll;
         }
 
@@ -118,141 +105,26 @@ public class ArmorChecklistScreen extends ModScreen {
     }
 
     private void loadChecklistData() {
-        try {
-            InputStream inputStream = SeymourAnalyzer.class.getResourceAsStream("/data/seymouranalyzer/checklistdata.json");
-
-            if (inputStream == null) {
-                SeymourAnalyzer.LOGGER.error("Could not load checklistdata.json");
-                return;
-            }
-
-            Gson gson = new Gson();
-            JsonObject root;
-            try (InputStreamReader reader = new InputStreamReader(inputStream, StandardCharsets.UTF_8)) {
-                root = gson.fromJson(reader, JsonObject.class);
-            }
-
-            // Load categories
-            JsonObject categoriesJson = root.getAsJsonObject("categories");
-            for (String categoryName : categoriesJson.keySet()) {
-                List<ChecklistEntry> entries = new ArrayList<>();
-                JsonArray array = categoriesJson.getAsJsonArray(categoryName);
-
-                for (JsonElement element : array) {
-                    JsonObject obj = element.getAsJsonObject();
-                    ChecklistEntry entry = new ChecklistEntry();
-                    entry.hex = obj.get("hex").getAsString().toUpperCase();
-                    entry.name = obj.get("name").getAsString();
-                    entry.pieces = new ArrayList<>();
-
-                    JsonArray piecesArray = obj.getAsJsonArray("pieces");
-                    for (JsonElement pieceElement : piecesArray) {
-                        entry.pieces.add(pieceElement.getAsString());
-                    }
-
-                    entries.add(entry);
-                }
-
-                categories.put(categoryName, entries);
-            }
-
-            // Load page order
-            JsonArray pageOrderArray = root.getAsJsonArray("normalPageOrder");
-            for (JsonElement element : pageOrderArray) {
-                String name = element.getAsString();
-                if (categories.containsKey(name)) {
-                    normalPageOrder.add(name);
-                } else {
-                    SeymourAnalyzer.LOGGER.warn("normalPageOrder references unknown category '{}', skipping", name);
-                }
-            }
-
-            Set<String> fadeDyeNames = loadFadeDyes();
-
-            // Append normal categories not listed in normalPageOrder.
-            for (String categoryName : categories.keySet()) {
-                if (!normalPageOrder.contains(categoryName) && !fadeDyeNames.contains(categoryName)) {
-                    SeymourAnalyzer.LOGGER.warn("Category '{}' not in normalPageOrder, appending at end", categoryName);
-                    normalPageOrder.add(categoryName);
-                }
-            }
-
-            // Load custom colors from config
-            loadCustomColors();
-
-            // Build fade dye page order from fade dye categories
-            fadeDyePageOrder.addAll(fadeDyeNames);
-            fadeDyePageOrder.sort(String.CASE_INSENSITIVE_ORDER);
-
-            // Start with normal page order
-            pageOrder = normalPageOrder;
-
-            SeymourAnalyzer.LOGGER.info("Loaded {} checklist categories (including {} fade dyes)",
-                categories.size(), fadeDyePageOrder.size());
-
-        } catch (Exception e) {
-            SeymourAnalyzer.LOGGER.error("Error loading checklist data", e);
-        }
+        ChecklistCatalog catalog = ChecklistCatalog.bundled();
+        if (catalog.normalCategories().isEmpty()) return;
+        catalog.normalCategories().forEach(this::addCatalogCategory);
+        catalog.fadeCategories().forEach(this::addCatalogCategory);
+        normalPageOrder.addAll(catalog.normalPageOrder());
+        fadeDyePageOrder.addAll(catalog.fadePageOrder());
+        loadCustomColors();
+        pageOrder = normalPageOrder;
     }
 
-    private Set<String> loadFadeDyes() {
-        try {
-            InputStream inputStream = SeymourAnalyzer.class.getResourceAsStream("/data/seymouranalyzer/colors.json");
-
-            if (inputStream == null) {
-                SeymourAnalyzer.LOGGER.error("Could not load colors.json for fade dyes");
-                return Collections.emptySet();
-            }
-
-            Gson gson = new Gson();
-            JsonObject root;
-            try (InputStreamReader reader = new InputStreamReader(inputStream, StandardCharsets.UTF_8)) {
-                root = gson.fromJson(reader, JsonObject.class);
-            }
-            JsonObject fadeDyes = root.getAsJsonObject("FADE_DYES");
-
-            if (fadeDyes == null) {
-                SeymourAnalyzer.LOGGER.warn("No FADE_DYES section found in colors.json");
-                return Collections.emptySet();
-            }
-
-            // Group stages by fade dye name
-            Map<String, List<ChecklistEntry>> fadeDyeCategories = new LinkedHashMap<>();
-
-            for (String key : fadeDyes.keySet()) {
-                // Parse "Aurora - Stage 1" format
-                String[] parts = key.split(" - Stage ");
-                if (parts.length == 2) {
-                    String dyeName = parts[0];
-                    String hexValue = fadeDyes.get(key).getAsString().toUpperCase();
-
-                    fadeDyeCategories.putIfAbsent(dyeName, new ArrayList<>());
-
-                    ChecklistEntry entry = new ChecklistEntry();
-                    entry.hex = hexValue;
-                    entry.name = key;
-                    entry.pieces = new ArrayList<>();
-                    entry.pieces.add("helmet");
-                    entry.pieces.add("chestplate");
-                    entry.pieces.add("leggings");
-                    entry.pieces.add("boots");
-
-                    fadeDyeCategories.get(dyeName).add(entry);
-                }
-            }
-
-            // Add all fade dye categories to main categories map
-            categories.putAll(fadeDyeCategories);
-
-            SeymourAnalyzer.LOGGER.info("Loaded {} fade dye categories with {} total stages",
-                fadeDyeCategories.size(),
-                fadeDyeCategories.values().stream().mapToInt(List::size).sum());
-            return fadeDyeCategories.keySet();
-
-        } catch (Exception e) {
-            SeymourAnalyzer.LOGGER.error("Error loading fade dyes", e);
-            return Collections.emptySet();
+    private void addCatalogCategory(String category, List<ChecklistCatalog.Entry> definitions) {
+        List<ChecklistEntry> entries = new ArrayList<>();
+        for (ChecklistCatalog.Entry definition : definitions) {
+            ChecklistEntry entry = new ChecklistEntry();
+            entry.hex = definition.hex();
+            entry.name = definition.name();
+            entry.pieces = definition.pieces();
+            entries.add(entry);
         }
+        categories.put(category, entries);
     }
 
     private void loadCustomColors() {
@@ -313,6 +185,7 @@ public class ArmorChecklistScreen extends ModScreen {
      */
     private void reloadCustomColorsIfNeeded() {
         if (customColorsNeedReload) {
+            pageCache.clear();
             loadCustomColors();
 
             // Update page order
@@ -332,7 +205,15 @@ public class ArmorChecklistScreen extends ModScreen {
     }
 
     private void calculateOptimalMatches() {
-        Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
+        CollectionManager.Snapshot snapshot = CollectionManager.getInstance().snapshot();
+        if (pageCacheRevision != snapshot.checklistRevision()) {
+            pageCache.clear();
+            pageCacheRevision = snapshot.checklistRevision();
+        }
+        Map<String, ArmorPiece> collection = snapshot.pieces();
+        if (!ChecklistCache.getInstance().isFor(snapshot.fingerprint())) {
+            ChecklistCacheGenerator.requestGeneration();
+        }
         boolean allProfilesSelected = SkyBlockProfileTracker.ALL_PROFILES.equals(selectedProfileId);
         if (!allProfilesSelected) {
             collection = collection.entrySet().stream()
@@ -342,7 +223,6 @@ public class ArmorChecklistScreen extends ModScreen {
                     Map.Entry::getValue
                 ));
         }
-        ChecklistCache cache = ChecklistCache.getInstance();
 
         if (pageOrder.isEmpty() || currentPage >= pageOrder.size()) return;
 
@@ -356,83 +236,31 @@ public class ArmorChecklistScreen extends ModScreen {
             entry.foundPieceUuids.clear();
         }
 
-        // Check if we have cached data for this category
-        ChecklistCache.CategoryCache categoryCache;
-        if (fadeDyeMode) {
-            categoryCache = cache.getFadeDyeOptimalCache(currentCategory);
-        } else {
-            categoryCache = cache.getNormalColorCache(currentCategory);
-        }
+        List<ChecklistMatcher.Stage> stages = entries.stream()
+            .map(entry -> new ChecklistMatcher.Stage(entry.hex, entry.pieces))
+            .toList();
+        PageCacheKey cacheKey = new PageCacheKey(fadeDyeMode, selectedProfileId, currentCategory, stages);
+        ChecklistCache.CategoryCache categoryCache = pageCache.get(cacheKey);
 
-        // If we have valid cached data, use it
-        if (allProfilesSelected
-                && categoryCache != null && categoryCache.matchesByIndex != null) {
-            // Validate that cached hex values match current entries
-            boolean cacheValid = true;
-            for (int i = 0; i < entries.size(); i++) {
-                ChecklistEntry entry = entries.get(i);
-                ChecklistCache.StageMatches stageMatches = categoryCache.matchesByIndex.get(i);
-                if (stageMatches != null && stageMatches.stageHex != null) {
-                    // Compare hex values (case-insensitive)
-                    if (!stageMatches.stageHex.equalsIgnoreCase(entry.hex)) {
-                        SeymourAnalyzer.LOGGER.info("Cache invalidated: hex mismatch for stage {}, cached={}, current={}",
-                            i, stageMatches.stageHex, entry.hex);
-                        cacheValid = false;
-                        break;
+        if (categoryCache != null) {
+            for (int index = 0; index < entries.size(); index++) {
+                ChecklistEntry entry = entries.get(index);
+                ChecklistCache.StageMatches cached = categoryCache.matchesByIndex.get(index);
+                for (String pieceType : PieceTypeUtil.pieceTypes) {
+                    ChecklistCache.MatchInfo match = switch (pieceType) {
+                        case "helmet" -> cached.helmet;
+                        case "chestplate" -> cached.chestplate;
+                        case "leggings" -> cached.leggings;
+                        case "boots" -> cached.boots;
+                        default -> null;
+                    };
+                    if (match != null && collection.containsKey(match.uuid)) {
+                        entry.foundPieces.put(pieceType, collection.get(match.uuid));
+                        entry.foundPieceUuids.put(pieceType, match.uuid);
                     }
                 }
             }
-
-            if (cacheValid) {
-                SeymourAnalyzer.LOGGER.info("Using cached matches for category: {}", currentCategory);
-
-                // Restore matches from cache
-                for (int i = 0; i < entries.size(); i++) {
-                    ChecklistEntry entry = entries.get(i);
-                    ChecklistCache.StageMatches stageMatches = categoryCache.matchesByIndex.get(i);
-                    if (stageMatches != null && stageMatches.calculated) {
-                    // Restore each piece match
-                    if (stageMatches.helmet != null) {
-                        ArmorPiece piece = collection.get(stageMatches.helmet.uuid);
-                        if (piece != null) {
-                            entry.foundPieces.put("helmet", piece);
-                            entry.foundPieceUuids.put("helmet", stageMatches.helmet.uuid);
-                        }
-                    }
-                    if (stageMatches.chestplate != null) {
-                        ArmorPiece piece = collection.get(stageMatches.chestplate.uuid);
-                        if (piece != null) {
-                            entry.foundPieces.put("chestplate", piece);
-                            entry.foundPieceUuids.put("chestplate", stageMatches.chestplate.uuid);
-                        }
-                    }
-                    if (stageMatches.leggings != null) {
-                        ArmorPiece piece = collection.get(stageMatches.leggings.uuid);
-                        if (piece != null) {
-                            entry.foundPieces.put("leggings", piece);
-                            entry.foundPieceUuids.put("leggings", stageMatches.leggings.uuid);
-                        }
-                    }
-                    if (stageMatches.boots != null) {
-                        ArmorPiece piece = collection.get(stageMatches.boots.uuid);
-                        if (piece != null) {
-                            entry.foundPieces.put("boots", piece);
-                            entry.foundPieceUuids.put("boots", stageMatches.boots.uuid);
-                        }
-                    }
-                }
-            }
-
-                return; // Cache hit, no need to recalculate
-            } else {
-                // Cache invalid, clear it for this category
-                if (fadeDyeMode) {
-                    cache.getFadeDyeOptimalCache().remove(currentCategory);
-                } else {
-                    cache.getNormalColorCache().remove(currentCategory);
-                }
-                SeymourAnalyzer.LOGGER.info("Cache cleared for category {} due to hex value changes", currentCategory);
-            }
+            return;
         }
 
         // No cache - calculate optimal matches
@@ -443,9 +271,6 @@ public class ArmorChecklistScreen extends ModScreen {
         categoryCache.category = currentCategory;
         categoryCache.isCalculating = true;
 
-        List<ChecklistMatcher.Stage> stages = entries.stream()
-            .map(entry -> new ChecklistMatcher.Stage(entry.hex, entry.pieces))
-            .toList();
         List<Map<String, ChecklistMatcher.Match>> assignments = ChecklistMatcher.assign(
             stages, collection, ArmorChecklistScreen::matchesChecklistPieceType);
         for (int index = 0; index < entries.size(); index++) {
@@ -460,19 +285,10 @@ public class ArmorChecklistScreen extends ModScreen {
         }
         categoryCache.isCalculating = false;
 
-        // The persisted cache represents the All view only; profile-specific results must not replace it.
-        if (allProfilesSelected) {
-            if (fadeDyeMode) {
-                cache.setFadeDyeOptimalCache(currentCategory, categoryCache);
-            } else {
-                cache.setNormalColorCache(currentCategory, categoryCache);
-            }
-            cache.save();
-            SeymourAnalyzer.LOGGER.info("Cached optimal matches for category: {}", currentCategory);
-        }
+        pageCache.put(cacheKey, categoryCache);
     }
 
-    private static boolean matchesChecklistPieceType(String pieceName, String pieceType) {
+    static boolean matchesChecklistPieceType(String pieceName, String pieceType) {
         String lower = pieceName.toLowerCase();
         return switch (pieceType) {
             case "helmet" -> lower.contains("helm") || lower.contains("hat")
@@ -516,6 +332,7 @@ public class ArmorChecklistScreen extends ModScreen {
             Component.literal("Profile: " + SkyBlockProfileTracker.getProfileLabel(selectedProfileId)),
             button -> {
                 profileDropdownOpen = !profileDropdownOpen;
+                if (profileDropdownOpen) profileDropdown.reset();
                 this.rebuildWidgets();
             })
             .bounds(280, 10, 145, 20)
@@ -562,7 +379,7 @@ public class ArmorChecklistScreen extends ModScreen {
 
     private void addProfileDropdownOptions() {
         if (!profileDropdownOpen) return;
-        for (Button option : ProfileDropdown.createOptions(280, 30, 145, selectedProfileId, profileId -> {
+        for (Button option : profileDropdown.createOptions(this.width, this.height, 280, 10, 145, 20, selectedProfileId, profileId -> {
             selectedProfileId = profileId;
             profileDropdownOpen = false;
             scrollOffset = 0;
@@ -651,7 +468,7 @@ public class ArmorChecklistScreen extends ModScreen {
             guiGraphics.text(this.font, "No checklist data loaded!", this.width / 2 - 70, this.height / 2, 0xFFFF5555);
             super.render(guiGraphics, mouseX, mouseY, delta);
             if (profileDropdownOpen) {
-                ProfileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 280, 10, 145, 20, selectedProfileId);
+                profileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 280, 10, 145, 20, selectedProfileId);
             }
             return;
         }
@@ -679,7 +496,7 @@ public class ArmorChecklistScreen extends ModScreen {
 
         super.render(guiGraphics, mouseX, mouseY, delta);
         if (profileDropdownOpen) {
-            ProfileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 280, 10, 145, 20, selectedProfileId);
+            profileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 280, 10, 145, 20, selectedProfileId);
         }
     }
 
@@ -880,7 +697,7 @@ public class ArmorChecklistScreen extends ModScreen {
 
         if (profileDropdownOpen) {
             if (button == 0) {
-                ProfileDropdown.getSelectedOption(mouseX, mouseY, 280, 10, 145, 20).ifPresent(profileId -> {
+                profileDropdown.getSelectedOption(mouseX, mouseY, this.width, this.height, 280, 10, 145, 20).ifPresent(profileId -> {
                     selectedProfileId = profileId;
                     scrollOffset = 0;
                     calculateOptimalMatches();
@@ -1097,6 +914,11 @@ public class ArmorChecklistScreen extends ModScreen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        if (profileDropdownOpen) {
+            profileDropdown.scroll(verticalAmount, this.width, this.height, 280, 10, 145, 20);
+            this.rebuildWidgets();
+            return true;
+        }
         if (pageOrder.isEmpty() || currentPage >= pageOrder.size()) return false;
 
         String currentCategory = pageOrder.get(currentPage);
@@ -1119,6 +941,7 @@ public class ArmorChecklistScreen extends ModScreen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent click, double deltaX, double deltaY) {
+        if (profileDropdownOpen) return true;
         if (isDraggingScrollbar && click.button() == 0) {
             if (pageOrder.isEmpty() || currentPage >= pageOrder.size()) {
                 isDraggingScrollbar = false;

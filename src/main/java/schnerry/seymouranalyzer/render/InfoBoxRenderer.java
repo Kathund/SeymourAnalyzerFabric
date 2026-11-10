@@ -22,6 +22,7 @@ import schnerry.seymouranalyzer.util.ColorMath;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Renders info box showing detailed color analysis for hovered items
@@ -30,6 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class InfoBoxRenderer {
     private static final boolean DEBUG = false; // Disable debugging
     private static InfoBoxRenderer instance;
+    private static final AtomicBoolean cacheInvalidated = new AtomicBoolean();
     private static HoveredItemData hoveredItemData = null;
     private static ItemStack lastHoveredStack = null;
     private static int boxX = 10;
@@ -93,6 +95,7 @@ public class InfoBoxRenderer {
      * This avoids timing issues where the slot might be empty by the time we check it
      */
     public void setHoveredItem(ItemStack stack, String itemName) {
+        refreshCacheInvalidation();
         if (DEBUG) {
             System.out.println("[InfoBox] setHoveredItem() called");
             System.out.println("[InfoBox]   Item: " + itemName);
@@ -132,11 +135,15 @@ public class InfoBoxRenderer {
      * Called after checklist cache regeneration to ensure stale data is not shown
      */
     public static void forceCloseHoveredDataCache() {
+        cacheInvalidated.set(true);
+    }
+
+    static void refreshCacheInvalidation() {
+        if (!cacheInvalidated.getAndSet(false)) return;
         hoveredItemData = null;
         lastHoveredStack = null;
         lastComputedUuid = null;
         ownedDeltaCache.clear();
-        if (DEBUG) System.out.println("[InfoBox] Forced clear of hovered item data cache");
     }
 
     /**
@@ -144,8 +151,7 @@ public class InfoBoxRenderer {
      * Forces recomputation of comparison values on the next hover.
      */
     public static void invalidateOwnedDeltaCache() {
-        ownedDeltaCache.clear();
-        lastComputedUuid = null; // Force recompute even for the currently hovered item
+        cacheInvalidated.set(true);
     }
 
     /**
@@ -206,6 +212,7 @@ public class InfoBoxRenderer {
 
     @SuppressWarnings("unused") // delta is required by Fabric API callback signature
     private static void render(GuiGraphicsExtractor guiGraphics, float delta, Screen currentScreen) {
+        refreshCacheInvalidation();
         if (DEBUG) {
             System.out.println("[InfoBox] render() called");
             System.out.println("[InfoBox] Current screen instance: " + System.identityHashCode(currentScreen));
@@ -255,11 +262,7 @@ public class InfoBoxRenderer {
         String wordMatch = config.isWordsEnabled() ? PatternDetector.getInstance().detectWordMatch(hex) : null;
         String specialPattern = config.isPatternsEnabled() ? PatternDetector.getInstance().detectPattern(hex) : null;
 
-        int itemRgb = Integer.parseInt(hex, 16);
-        int targetRgb = Integer.parseInt(analysis.bestMatch().targetHex(), 16);
-        int absoluteDist = Math.abs(((itemRgb >> 16) & 0xFF) - ((targetRgb >> 16) & 0xFF)) +
-                          Math.abs(((itemRgb >> 8) & 0xFF) - ((targetRgb >> 8) & 0xFF)) +
-                          Math.abs((itemRgb & 0xFF) - (targetRgb & 0xFF));
+        int absoluteDist = analysis.bestMatch().absoluteDistance();
 
         // Get checklist status from cache for the best match hex
         ChecklistStatus checklistStatus = getChecklistStatusForHex(analysis.bestMatch().targetHex(), itemName);

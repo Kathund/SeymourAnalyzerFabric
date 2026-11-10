@@ -7,6 +7,8 @@ import com.mojang.brigadier.suggestion.SuggestionProvider;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.ChatComponent;
+import net.minecraft.client.multiplayer.chat.GuiMessage;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.*;
 import schnerry.seymouranalyzer.SeymourAnalyzer;
@@ -17,10 +19,13 @@ import schnerry.seymouranalyzer.config.ConfigScreen;
 import schnerry.seymouranalyzer.config.PriorityEditorScreen;
 import schnerry.seymouranalyzer.data.ArmorPiece;
 import schnerry.seymouranalyzer.data.CollectionManager;
+import schnerry.seymouranalyzer.data.ColorDataRebuildManager;
+import schnerry.seymouranalyzer.data.CollectionSearch;
 import schnerry.seymouranalyzer.data.ColorDatabase;
 import schnerry.seymouranalyzer.debug.ItemDebugger;
 import schnerry.seymouranalyzer.gambling.GamblingScreen;
 import schnerry.seymouranalyzer.gui.*;
+import schnerry.seymouranalyzer.mixin.ChatComponentAccessor;
 import schnerry.seymouranalyzer.render.BlockHighlighter;
 import schnerry.seymouranalyzer.render.HexTooltipRenderer;
 import schnerry.seymouranalyzer.render.InfoBoxRenderer;
@@ -32,6 +37,8 @@ import schnerry.seymouranalyzer.util.ColorMath;
 import schnerry.seymouranalyzer.util.SkyBlockProfileTracker;
 
 import java.net.URI;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 import static net.fabricmc.fabric.api.client.command.v2.ClientCommands.*;
@@ -40,6 +47,9 @@ import static net.fabricmc.fabric.api.client.command.v2.ClientCommands.*;
  * Handles all /seymour commands
  */
 public class SeymourCommand {
+
+    private static final DateTimeFormatter PROFILE_DEBUG_TIME =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS XXX").withZone(ZoneId.systemDefault());
 
     private static final String[] TOGGLE_OPTIONS = {
         "infobox", "highlights", "fade", "3p", "sets", "words", "pattern",
@@ -230,14 +240,21 @@ public class SeymourCommand {
                 .then(argument("hexes", StringArgumentType.greedyString())
                     .executes(SeymourCommand::compareHexes)))
 
-            // /seymour debug - log all data from next hovered item
             .then(literal("debug")
-                .executes(SeymourCommand::enableDebugMode))
+                .executes(SeymourCommand::showDebugHelp)
+                .then(literal("item")
+                    .executes(SeymourCommand::enableDebugMode))
+                .then(literal("profile")
+                    .executes(SeymourCommand::showProfileDebug))
+                .then(literal("visitorroll")
+                    .executes(SeymourCommand::simulateVisitorRoll)))
 
 
             // /seymour rebuild <type> - rebuild collection data
             .then(literal("rebuild")
                 .executes(SeymourCommand::showRebuildHelp)
+                .then(literal("colors")
+                    .executes(SeymourCommand::rebuildColors))
                 .then(literal("words")
                     .executes(SeymourCommand::rebuildWords))
                 .then(literal("analysis")
@@ -341,6 +358,7 @@ public class SeymourCommand {
         sendCommandLine(ctx, "/seymour stats", "§8/seymour stats §7- Print the amount of T1/T2/Dupes");
         sendCommandLine(ctx, "/seymour roll", "§5/seymour roll §7- Open gambling roll animation");
         sendCommandLine(ctx, "/seymour discord", "§9/seymour discord §7- Open Seymour Cafe Discord invite");
+        sendCommandLine(ctx, "/seymour debug", "§7/seymour debug §7- Show debug commands");
 
         int size = CollectionManager.getInstance().size();
         ctx.getSource().sendFeedback(Component.literal("§7Collection: §e" + size + " §7pieces"));
@@ -933,21 +951,14 @@ public class SeymourCommand {
             return 0;
         }
 
-        int added = 0;
-        for (schnerry.seymouranalyzer.data.ArmorPiece piece : badge.getPieces()) {
-            if (!CollectionManager.getInstance().hasPiece(piece.getUuid())) {
-                CollectionManager.getInstance().addPiece(piece);
-                added++;
-            }
-        }
-
-        schnerry.seymouranalyzer.scanner.TradeScanner.getInstance().removeAddBadge(badgeId);
-        CollectionManager.getInstance().forceSync();
+        int added = schnerry.seymouranalyzer.scanner.TradeScanner.getInstance()
+            .addReceivedPieces(badgeId, CollectionManager.getInstance());
 
         ctx.getSource().sendFeedback(Component.literal(
             "§a[Seymour Analyzer] §7Added §e" + added + " §7piece" +
             (added == 1 ? "" : "s") + " from trade with §e" + badge.getTradePartner() +
-            " §7to database. New total: §e" + CollectionManager.getInstance().size()));
+            " §7to database. New total: §e" + CollectionManager.getInstance().size()
+                + (badge.getProfileId() == null ? " §eTrade profile was unknown; received pieces remain Unassigned." : "")));
         return 1;
     }
 
@@ -1009,23 +1020,7 @@ public class SeymourCommand {
                 .append(" piece").append(exportCollection.size() == 1 ? "" : "s").append("\n\n");
 
             for (ArmorPiece piece : exportCollection.values()) {
-                String name = piece.getPieceName() != null ? piece.getPieceName() : "Unknown";
-                String hex = piece.getHexcode() != null ? ("#" + piece.getHexcode().toUpperCase()) : "#??????";
-
-                String top = "N/A";
-                if (piece.getBestMatch() != null) {
-                    ArmorPiece.BestMatch best = piece.getBestMatch();
-                    top = best.colorName + " (ΔE: " + String.format("%.2f", best.deltaE) +
-                          " | Abs: " + best.absoluteDistance + ")";
-                }
-
-                pretty.append(name).append(" | ").append(hex).append(" | Top: ").append(top);
-
-                if (piece.getSpecialPattern() != null) {
-                    pretty.append(" | Pattern: ").append(piece.getSpecialPattern());
-                }
-
-                pretty.append("\n");
+                pretty.append(piece.toExportLine());
             }
 
             // Copy to clipboard using GLFW (Minecraft's clipboard system)
@@ -1084,23 +1079,7 @@ public class SeymourCommand {
                 .append(" piece").append(collection.size() == 1 ? "" : "s").append("\n\n");
 
             for (ArmorPiece piece : collection) {
-                String name = piece.getPieceName() != null ? piece.getPieceName() : "Unknown";
-                String hex = piece.getHexcode() != null ? ("#" + piece.getHexcode().toUpperCase()) : "#??????";
-
-                String top = "N/A";
-                if (piece.getBestMatch() != null) {
-                    ArmorPiece.BestMatch best = piece.getBestMatch();
-                    top = best.colorName + " (ΔE: " + String.format("%.2f", best.deltaE) +
-                          " | Abs: " + best.absoluteDistance + ")";
-                }
-
-                pretty.append(name).append(" | ").append(hex).append(" | Top: ").append(top);
-
-                if (piece.getSpecialPattern() != null) {
-                    pretty.append(" | Pattern: ").append(piece.getSpecialPattern());
-                }
-
-                pretty.append("\n");
+                pretty.append(piece.toExportLine());
             }
 
             Minecraft mc = Minecraft.getInstance();
@@ -1218,6 +1197,16 @@ public class SeymourCommand {
         return 1;
     }
 
+    private static int simulateVisitorRoll(CommandContext<FabricClientCommandSource> ctx) {
+        runOnClientThread(() -> {
+            Minecraft client = Minecraft.getInstance();
+            if (client.player == null) return;
+            client.gui.setScreen(GamblingScreen.simulateVisitor(client.player.getMainHandItem()));
+        });
+        ctx.getSource().sendFeedback(Component.literal("§a[Seymour Debug] §7Visitor roll preview; roll statistics are unchanged."));
+        return 1;
+    }
+
     private static int openRollStatsGUI(CommandContext<FabricClientCommandSource> ctx) {
         runOnClientThread(() -> Minecraft.getInstance().gui.setScreen(new RollStatsScreen(null)));
         return 1;
@@ -1261,35 +1250,27 @@ public class SeymourCommand {
             }
 
             String activeProfileName = SkyBlockProfileTracker.getActiveProfileName().orElse(activeProfileId);
-            List<ArmorPiece> foundPieces = new ArrayList<>();
+            CollectionSearch.Result matches = CollectionSearch.find(collection.values(), validHexes, activeProfileId);
+            List<ArmorPiece> foundPieces = new ArrayList<>(matches.confirmed());
+            foundPieces.addAll(matches.unassigned());
             Set<String> foundChestLocations = new HashSet<>();
             List<BlockPos> blocksToHighlight = new ArrayList<>();
             Set<String> foundHexes = new HashSet<>();
             Map<String, Integer> foreignProfileMatches = new LinkedHashMap<>();
 
-            for (ArmorPiece piece : collection.values()) {
-                if (piece.getHexcode() == null) continue;
-                String pieceHex = piece.getHexcode().toUpperCase();
-                if (validHexes.contains(pieceHex) && activeProfileId.equals(piece.getProfileId())) {
-                    foundPieces.add(piece);
-                    foundHexes.add(pieceHex);
-
-                    // Track chest location if available and add to highlighter
-                    ArmorPiece.ChestLocation chestLoc = piece.getChestLocation();
-                    if (chestLoc != null) {
-                        foundChestLocations.add(chestLoc.toString());
-                        // Add block position to highlight
-                        BlockPos blockPos = new BlockPos(chestLoc.x, chestLoc.y, chestLoc.z);
-                        if (!blocksToHighlight.contains(blockPos)) {
-                            blocksToHighlight.add(blockPos);
-                        }
+            for (ArmorPiece piece : foundPieces) {
+                foundHexes.add(piece.getHexcode().toUpperCase(Locale.ROOT));
+                ArmorPiece.ChestLocation chestLoc = piece.getChestLocation();
+                if (chestLoc != null) {
+                    foundChestLocations.add(chestLoc.toString());
+                    BlockPos blockPos = new BlockPos(chestLoc.x, chestLoc.y, chestLoc.z);
+                    if (!blocksToHighlight.contains(blockPos)) {
+                        blocksToHighlight.add(blockPos);
                     }
-                } else if (validHexes.contains(pieceHex)) {
-                    String storedProfileName = piece.getProfileId() == null
-                        ? "Unassigned"
-                        : SkyBlockProfileTracker.getProfileLabel(piece.getProfileId());
-                    foreignProfileMatches.merge(storedProfileName, 1, Integer::sum);
                 }
+            }
+            for (ArmorPiece piece : matches.otherProfiles()) {
+                foreignProfileMatches.merge(SkyBlockProfileTracker.getProfileLabel(piece.getProfileId()), 1, Integer::sum);
             }
 
             // Add all found blocks to the highlighter
@@ -1307,6 +1288,13 @@ public class SeymourCommand {
             ctx.getSource().sendFeedback(Component.literal("§a§l[Seymour Analyzer] §7- Search Results"));
             ctx.getSource().sendFeedback(Component.literal("§7Searching for §e" + validHexes.size() + " §7hex code(s)"));
 
+            if (!matches.unassigned().isEmpty()) {
+                ctx.getSource().sendFeedback(Component.literal(
+                    "§e[Seymour] " + matches.unassigned().size() + " unassigned match(es) included. Their saved locations are"
+                        + " unverified on " + activeProfileName + " and may belong to another profile or account."
+                        + " Open the actual chest to confirm and assign any pieces seen there."));
+            }
+
             for (Map.Entry<String, Integer> entry : foreignProfileMatches.entrySet()) {
                 ctx.getSource().sendError(Component.literal(
                     "§c" + entry.getValue() + " piece(s) not on current profile §e" + activeProfileName
@@ -1317,17 +1305,20 @@ public class SeymourCommand {
             if (foundPieces.isEmpty()) {
                 ctx.getSource().sendFeedback(Component.literal("§c§lNo pieces found!"));
             } else {
-                ctx.getSource().sendFeedback(Component.literal("§a§lFound " + foundPieces.size() + " piece(s):"));
+                ctx.getSource().sendFeedback(Component.literal("§a§lMatches: " + matches.confirmed().size()
+                    + " on current profile§r§e, " + matches.unassigned().size() + " unassigned (unverified):"));
 
                 // Limit display to first 20 pieces
                 int displayLimit = Math.min(20, foundPieces.size());
                 for (int i = 0; i < displayLimit; i++) {
                     ArmorPiece piece = foundPieces.get(i);
-                    ctx.getSource().sendFeedback(Component.literal("  §7" + piece.getPieceName() + " §f#" + piece.getHexcode()));
+                    String uncertainty = piece.isProfileUnassigned() ? " §e[Unassigned - unverified]" : "";
+                    ctx.getSource().sendFeedback(Component.literal("  §7" + piece.getPieceName() + " §f#" + piece.getHexcode() + uncertainty));
 
                     ArmorPiece.ChestLocation chestLoc = piece.getChestLocation();
                     if (chestLoc != null) {
-                        ctx.getSource().sendFeedback(Component.literal("    §7at §e" + chestLoc.toString()));
+                        ctx.getSource().sendFeedback(Component.literal("    §7" + (piece.isProfileUnassigned() ? "saved at " : "at ")
+                            + "§e" + chestLoc.toString()));
                     }
                 }
 
@@ -1336,7 +1327,7 @@ public class SeymourCommand {
                 }
 
                 if (!foundChestLocations.isEmpty()) {
-                    ctx.getSource().sendFeedback(Component.literal("§a§lFound in " + foundChestLocations.size() + " container(s)!"));
+                    ctx.getSource().sendFeedback(Component.literal("§aHighlighted " + foundChestLocations.size() + " saved container location(s)."));
 
                     // Build clickable message using ClickEvent.RunCommand record
                     Style style = Style.EMPTY
@@ -1385,6 +1376,41 @@ public class SeymourCommand {
         return 1;
     }
 
+    private static int showDebugHelp(CommandContext<FabricClientCommandSource> ctx) {
+        ctx.getSource().sendFeedback(Component.literal("§a[Seymour] §7Debug commands:"));
+        sendCommandLine(ctx, "/seymour debug item", "§e/seymour debug item §7- Enable item capture logging");
+        sendCommandLine(ctx, "/seymour debug visitorroll", "§e/seymour debug visitorroll §7- Preview visitor animation with held armor or a random piece");
+        sendCommandLine(ctx, "/seymour debug profile", "§e/seymour debug profile §7- Show detected profile and switch messages");
+        return 1;
+    }
+
+    private static int showProfileDebug(CommandContext<FabricClientCommandSource> ctx) {
+        String pendingProfile = SkyBlockProfileTracker.getPendingProfileName().orElse("None");
+        Optional<SkyBlockProfileTracker.ProfileDetection> detection = SkyBlockProfileTracker.getLastProfileDetection();
+        if (detection.isEmpty()) {
+            ctx.getSource().sendFeedback(Component.literal(
+                "§a[Seymour Debug] §7No SkyBlock profile has been detected yet.\n§7Pending profile name: §f" + pendingProfile));
+            return 1;
+        }
+
+        SkyBlockProfileTracker.ProfileDetection profile = detection.get();
+        String customName = ClothConfig.getInstance().getCustomProfileNames().getOrDefault(profile.profileId(), "None");
+        Component messages = Component.literal(
+            "Profile-name message [" + PROFILE_DEBUG_TIME.format(profile.nameReceivedAt()) + "]\n"
+                + profile.nameMessage() + "\n\nSwitch-triggering message ["
+                + PROFILE_DEBUG_TIME.format(profile.switchedAt()) + "]\n" + profile.switchMessage());
+        ctx.getSource().sendFeedback(Component.literal(
+            "§a[Seymour Debug] §7Active profile: §e" + SkyBlockProfileTracker.getProfileLabel(profile.profileId())
+                + "\n§7Hypixel name: §f" + profile.profileName()
+                + "\n§7Profile ID: §f" + profile.profileId()
+                + "\n§7Custom name: §f" + customName
+                + "\n§7Detected at: §f" + PROFILE_DEBUG_TIME.format(profile.switchedAt())
+                + "\n§7Pending profile name: §f" + pendingProfile
+                + "\n§8Hover to see the detection messages and timestamps.")
+            .withStyle(style -> style.withHoverEvent(new HoverEvent.ShowText(messages))));
+        return 1;
+    }
+
     private static int enableDebugMode(CommandContext<FabricClientCommandSource> ctx) {
         ItemDebugger.getInstance().enable();
         return 1;
@@ -1393,6 +1419,7 @@ public class SeymourCommand {
     private static int showRebuildHelp(CommandContext<FabricClientCommandSource> ctx) {
         ctx.getSource().sendFeedback(Component.literal("§8§m----------------------------------------------------"));
         ctx.getSource().sendFeedback(Component.literal("§a§l[Seymour Analyzer] §7- Rebuild Commands:"));
+        sendCommandLine(ctx, "/seymour rebuild colors", "§e/seymour rebuild colors §7- Accept the pending color-data update");
         sendCommandLine(ctx, "/seymour rebuild words", "§e/seymour rebuild words §7- Rebuild word matches");
         sendCommandLine(ctx, "/seymour rebuild analysis", "§e/seymour rebuild analysis §7- Rebuild analysis with current toggles");
         sendCommandLine(ctx, "/seymour rebuild matches", "§e/seymour rebuild matches §7- Rebuild top 3 match data");
@@ -1403,225 +1430,125 @@ public class SeymourCommand {
     }
 
     private static int rebuildWords(CommandContext<FabricClientCommandSource> ctx) {
-        ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Preparing word rebuild..."));
-
-        new Thread(() -> {
-            try {
-                Thread.sleep(50); // Small delay like the old module
-
-                Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
-                ArrayList<String> keys = new ArrayList<>(collection.keySet());
-                int total = keys.size();
-                int updated = 0;
-
-                ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Starting word rebuild for §e" + total + " §7pieces..."));
-
-                PatternDetector detector = PatternDetector.getInstance();
-
-                for (int i = 0; i < total; i++) {
-                    String uuid = keys.get(i);
-                    ArmorPiece piece = collection.get(uuid);
-
-                    if (piece != null && piece.getHexcode() != null) {
-                        String wordMatch = detector.detectWordMatch(piece.getHexcode());
-                        piece.setWordMatch(wordMatch);
-                        updated++;
-                    }
-
-                    // Progress updates every 500 items, plus one final update for partial batches.
-                    if ((i + 1) % 500 == 0 || i == total - 1) {
-                        int progress = (int) ((i + 1) / (float) total * 100);
-                        ctx.getSource().sendFeedback(Component.literal("§7Progress: §e" + (i + 1) + "§7/§e" + total + " §7(§a" + progress + "%§7)"));
-                    }
-                }
-
-                ctx.getSource().sendFeedback(Component.literal("§7Saving collection..."));
-                CollectionManager.getInstance().save();
-
-                ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Rebuilt word matches for §e" + updated + " §7pieces!"));
-
-            } catch (Exception e) {
-                ctx.getSource().sendError(Component.literal("§c[Seymour] §7Error during rebuild: " + e.getMessage()));
-                reportCommandError(ctx, "rebuilding word matches", e);
-            }
-        }).start();
-
-        return 1;
+        return startRebuild(ctx, ColorDataRebuildManager.Type.WORDS);
     }
 
     private static int rebuildAnalysis(CommandContext<FabricClientCommandSource> ctx) {
-        ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Preparing analysis rebuild..."));
-
-        new Thread(() -> {
-            try {
-                Thread.sleep(50);
-
-                Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
-                ArrayList<String> keys = new ArrayList<>(collection.keySet());
-                int total = keys.size();
-                int updated = 0;
-
-                ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Starting analysis rebuild for §e" + total + " §7pieces..."));
-
-                ColorAnalyzer analyzer = ColorAnalyzer.getInstance();
-
-                for (int i = 0; i < total; i++) {
-                    String uuid = keys.get(i);
-                    ArmorPiece piece = collection.get(uuid);
-
-                    if (piece != null && piece.getHexcode() != null && piece.getPieceName() != null) {
-                        ColorAnalyzer.AnalysisResult analysis = analyzer.analyzeArmorColor(piece.getHexcode(), piece.getPieceName());
-
-                        if (analysis != null && analysis.bestMatch() != null) {
-                            ColorAnalyzer.ColorMatch best = analysis.bestMatch();
-
-                            // Calculate absolute distance
-                            int itemRgb = Integer.parseInt(piece.getHexcode(), 16);
-                            int targetRgb = Integer.parseInt(best.targetHex(), 16);
-                            int absoluteDist = Math.abs(((itemRgb >> 16) & 0xFF) - ((targetRgb >> 16) & 0xFF)) +
-                                              Math.abs(((itemRgb >> 8) & 0xFF) - ((targetRgb >> 8) & 0xFF)) +
-                                              Math.abs((itemRgb & 0xFF) - (targetRgb & 0xFF));
-
-                            // Update piece with best match data
-                            piece.setBestMatch(best.name(), best.targetHex(), best.deltaE(), absoluteDist, analysis.tier());
-                            updated++;
-                        }
-                    }
-
-                    if ((i + 1) % 500 == 0 || i == total - 1) {
-                        int progress = (int) ((i + 1) / (float) total * 100);
-                        ctx.getSource().sendFeedback(Component.literal("§7Progress: §e" + (i + 1) + "§7/§e" + total + " §7(§a" + progress + "%§7)"));
-                    }
-                }
-
-                ctx.getSource().sendFeedback(Component.literal("§7Saving collection..."));
-                CollectionManager.getInstance().save();
-
-                ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Rebuilt analysis for §e" + updated + " §7pieces!"));
-                ctx.getSource().sendFeedback(Component.literal("§7This applied current toggle settings (fade/3p/sets/custom)"));
-
-            } catch (Exception e) {
-                ctx.getSource().sendError(Component.literal("§c[Seymour] §7Error during rebuild: " + e.getMessage()));
-                reportCommandError(ctx, "rebuilding analysis", e);
-            }
-        }).start();
-
-        return 1;
+        return startRebuild(ctx, ColorDataRebuildManager.Type.ANALYSIS);
     }
 
     private static int rebuildMatches(CommandContext<FabricClientCommandSource> ctx) {
-        ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Preparing matches rebuild..."));
+        return startRebuild(ctx, ColorDataRebuildManager.Type.MATCHES);
+    }
 
-        new Thread(() -> {
-            try {
-                Thread.sleep(50);
+    private static int rebuildColors(CommandContext<FabricClientCommandSource> ctx) {
+        return startRebuild(ctx, ColorDataRebuildManager.Type.COLORS);
+    }
 
-                Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
-                ArrayList<String> keys = new ArrayList<>(collection.keySet());
-                int total = keys.size();
-                int updated = 0;
+    private static int startRebuild(CommandContext<FabricClientCommandSource> ctx, ColorDataRebuildManager.Type type) {
+        RebuildFeedback feedback = new RebuildFeedback();
+        return ColorDataRebuildManager.start(type, feedback::update,
+            error -> runOnClientThread(() -> reportCommandError(ctx, "rebuilding collection", error))) ? 1 : 0;
+    }
 
-                ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Starting matches rebuild for §e" + total + " §7pieces..."));
+    static final class RebuildFeedback {
+        private GuiMessage message;
+        private ChatComponent chat;
+        private final java.util.concurrent.atomic.AtomicReference<String> pending = new java.util.concurrent.atomic.AtomicReference<>();
+        private final java.util.concurrent.atomic.AtomicBoolean queued = new java.util.concurrent.atomic.AtomicBoolean();
+        private final java.util.function.Consumer<Runnable> scheduler;
+        private final java.util.function.Consumer<String> display;
 
-                ColorAnalyzer analyzer = ColorAnalyzer.getInstance();
+        RebuildFeedback() {
+            scheduler = SeymourCommand::runOnClientThread;
+            display = this::display;
+        }
 
-                for (int i = 0; i < total; i++) {
-                    String uuid = keys.get(i);
-                    ArmorPiece piece = collection.get(uuid);
+        RebuildFeedback(java.util.function.Consumer<Runnable> scheduler, java.util.function.Consumer<String> display) {
+            this.scheduler = scheduler;
+            this.display = display;
+        }
 
-                    if (piece != null && piece.getHexcode() != null && piece.getPieceName() != null) {
-                        ColorAnalyzer.AnalysisResult analysis = analyzer.analyzeArmorColor(piece.getHexcode(), piece.getPieceName());
+        void update(String text) {
+            pending.set(text);
+            schedule();
+        }
 
-                        if (analysis != null && analysis.top3Matches() != null && !analysis.top3Matches().isEmpty()) {
-                            int itemRgb = Integer.parseInt(piece.getHexcode(), 16);
-
-                            // Build top 3 matches array
-                            List<ArmorPiece.ColorMatch> top3 = new ArrayList<>();
-
-                            for (int m = 0; m < Math.min(3, analysis.top3Matches().size()); m++) {
-                                ColorAnalyzer.ColorMatch match = analysis.top3Matches().get(m);
-                                int matchRgb = Integer.parseInt(match.targetHex(), 16);
-                                int matchAbsoluteDist = Math.abs(((itemRgb >> 16) & 0xFF) - ((matchRgb >> 16) & 0xFF)) +
-                                                       Math.abs(((itemRgb >> 8) & 0xFF) - ((matchRgb >> 8) & 0xFF)) +
-                                                       Math.abs((itemRgb & 0xFF) - (matchRgb & 0xFF));
-
-                                ArmorPiece.ColorMatch colorMatch = new ArmorPiece.ColorMatch(
-                                    match.name(), match.targetHex(), match.deltaE(), matchAbsoluteDist, match.tier()
-                                );
-                                colorMatch.isCustom = match.isCustom();
-                                colorMatch.isFade = match.isFade();
-                                top3.add(colorMatch);
-                            }
-
-                            piece.setAllMatches(top3);
-                            updated++;
-                        }
-                    }
-
-                    if ((i + 1) % 500 == 0 || i == total - 1) {
-                        int progress = (int) ((i + 1) / (float) total * 100);
-                        ctx.getSource().sendFeedback(Component.literal("§7Progress: §e" + (i + 1) + "§7/§e" + total + " §7(§a" + progress + "%§7)"));
-                    }
+        private void schedule() {
+            if (!queued.compareAndSet(false, true)) return;
+            scheduler.accept(() -> {
+                try {
+                    display.accept(pending.getAndSet(null));
+                } finally {
+                    queued.set(false);
+                    if (pending.get() != null) schedule();
                 }
+            });
+        }
 
-                ctx.getSource().sendFeedback(Component.literal("§7Saving collection..."));
-                CollectionManager.getInstance().save();
-
-                ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Rebuilt match data for §e" + updated + " §7pieces!"));
-
-            } catch (Exception e) {
-                ctx.getSource().sendError(Component.literal("§c[Seymour] §7Error during rebuild: " + e.getMessage()));
-                reportCommandError(ctx, "rebuilding matches", e);
+        private void display(String text) {
+            Minecraft client = Minecraft.getInstance();
+            ChatComponent currentChat = client.gui.hud.getChat();
+            if (chat != currentChat) message = null;
+            chat = currentChat;
+            Component replacement = Component.literal(text);
+            ChatComponentAccessor access = (ChatComponentAccessor) chat;
+            List<GuiMessage> messages = access.seymour$getAllMessages();
+            GuiMessage previous = message;
+            GuiMessage updated = previous == null ? null
+                : replaceMessage(messages, previous, replacement, client.gui.hud.getGuiTicks());
+            if (updated == null) {
+                chat.addClientSystemMessage(replacement);
+                // Chat handlers can copy or decorate the submitted component.
+                message = messages.isEmpty() ? null : messages.getFirst();
+                return;
             }
-        }).start();
+            message = updated;
+            List<GuiMessage.Line> lines = access.seymour$getTrimmedMessages();
+            if (lines.stream().noneMatch(line -> line.parent() == previous)) return;
+            int width = Math.max(1, (int) Math.floor(access.seymour$getWidth() / access.seymour$getScale()));
+            int scrollPosition = replaceDisplayedLines(lines, previous, updated,
+                updated.splitLines(client.font, width), access.seymour$getChatScrollbarPos());
+            access.seymour$setChatScrollbarPos(Math.clamp(scrollPosition, 0,
+                Math.max(0, lines.size() - chat.getLinesPerPage())));
+        }
 
-        return 1;
+        static int replaceDisplayedLines(List<GuiMessage.Line> lines, GuiMessage previous, GuiMessage updated,
+                                         List<net.minecraft.util.FormattedCharSequence> wrapped, int scrollPosition) {
+            int first = -1;
+            int count = 0;
+            for (int index = 0; index < lines.size(); index++) {
+                if (lines.get(index).parent() == previous) {
+                    if (first < 0) first = index;
+                    count++;
+                }
+            }
+            if (first < 0) return scrollPosition;
+            lines.removeIf(line -> line.parent() == previous);
+            for (int index = wrapped.size() - 1; index >= 0; index--) {
+                lines.add(first + wrapped.size() - 1 - index,
+                    new GuiMessage.Line(updated, wrapped.get(index), index == wrapped.size() - 1));
+            }
+            if (scrollPosition > 0) {
+                if (scrollPosition >= first + count) return scrollPosition + wrapped.size() - count;
+                if (scrollPosition >= first) return first + Math.min(scrollPosition - first, Math.max(0, wrapped.size() - 1));
+            }
+            return scrollPosition;
+        }
+
+        static GuiMessage replaceMessage(List<GuiMessage> messages, GuiMessage previous,
+                                         Component replacement, int tick) {
+            int index = messages.indexOf(previous);
+            if (index < 0) return null;
+            GuiMessage updated = new GuiMessage(tick, replacement,
+                previous.signature(), previous.source(), previous.tag());
+            messages.set(index, updated);
+            return updated;
+        }
     }
 
     private static int rebuildPattern(CommandContext<FabricClientCommandSource> ctx) {
-        ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Preparing pattern rebuild..."));
-
-        new Thread(() -> {
-            try {
-                Thread.sleep(50);
-
-                Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
-                ArrayList<String> keys = new ArrayList<>(collection.keySet());
-                int total = keys.size();
-                int updated = 0;
-
-                ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Starting pattern rebuild for §e" + total + " §7pieces..."));
-
-                PatternDetector detector = PatternDetector.getInstance();
-
-                for (int i = 0; i < total; i++) {
-                    String uuid = keys.get(i);
-                    ArmorPiece piece = collection.get(uuid);
-
-                    if (piece != null && piece.getHexcode() != null) {
-                        String pattern = detector.detectPattern(piece.getHexcode());
-                        piece.setSpecialPattern(pattern);
-                        updated++;
-                    }
-
-                    if ((i + 1) % 500 == 0 || i == total - 1) {
-                        int progress = (int) ((i + 1) / (float) total * 100);
-                        ctx.getSource().sendFeedback(Component.literal("§7Progress: §e" + (i + 1) + "§7/§e" + total + " §7(§a" + progress + "%§7)"));
-                    }
-                }
-
-                ctx.getSource().sendFeedback(Component.literal("§7Saving collection..."));
-                CollectionManager.getInstance().save();
-
-                ctx.getSource().sendFeedback(Component.literal("§a[Seymour Analyzer] §7Rebuilt pattern data for §e" + updated + " §7pieces!"));
-
-            } catch (Exception e) {
-                ctx.getSource().sendError(Component.literal("§c[Seymour] §7Error during rebuild: " + e.getMessage()));
-                reportCommandError(ctx, "rebuilding pattern data", e);
-            }
-        }).start();
-
-        return 1;
+        return startRebuild(ctx, ColorDataRebuildManager.Type.PATTERN);
     }
 
     private static void runOnClientThread(Runnable action) {

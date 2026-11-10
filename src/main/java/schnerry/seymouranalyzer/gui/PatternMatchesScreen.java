@@ -18,10 +18,13 @@ import java.util.*;
  */
 public class PatternMatchesScreen extends ModScreen {
     private List<PatternMatchEntry> patternMatches = new ArrayList<>();
+    private final List<PatternRow> rows = new ArrayList<>();
+    private long collectionRevision = -1;
     private int scrollOffset = 0;
     private Map<String, Integer> patternCounts = new LinkedHashMap<>();
     private String selectedProfileId;
     private boolean profileDropdownOpen;
+    private final ProfileDropdown profileDropdown = new ProfileDropdown();
 
     // Scrollbar dragging
     private boolean isDraggingScrollbar = false;
@@ -55,6 +58,9 @@ public class PatternMatchesScreen extends ModScreen {
     }
 
     private void loadPatternMatches() {
+        cachedRows.clear();
+        contextMenu = null;
+        collectionRevision = CollectionManager.getInstance().getRevision();
         Map<String, PatternMatchEntry> patternMap = new HashMap<>();
         Map<String, ArmorPiece> collection = CollectionManager.getInstance().getCollection();
         PatternDetector detector = PatternDetector.getInstance();
@@ -99,11 +105,27 @@ public class PatternMatchesScreen extends ModScreen {
         for (PatternMatchEntry entry : patternMatches) {
             patternCounts.put(entry.patternType, entry.pieces.size());
         }
+        rows.clear();
+        for (PatternMatchEntry entry : patternMatches) {
+            for (int i = 0; i < entry.pieces.size(); i++) {
+                PatternRow row = new PatternRow();
+                row.patternType = entry.patternType;
+                row.piece = entry.pieces.get(i);
+                row.isFirst = (i == 0);
+                row.description = getPatternDescription(entry.patternType, row.piece.getHexcode());
+                rows.add(row);
+            }
+        }
+    }
+
+    private ScrollbarRenderer.Viewport viewport() {
+        return ScrollbarRenderer.viewport(this.height, 75, 35, 20);
     }
 
     @Override
     protected void init() {
         super.init();
+        cachedRows.clear();
 
         // Back button
         Button backBtn = Button.builder(Component.literal("← Back to Database"), button -> {
@@ -115,6 +137,7 @@ public class PatternMatchesScreen extends ModScreen {
             Component.literal("Profile: " + SkyBlockProfileTracker.getProfileLabel(selectedProfileId)),
             button -> {
                 profileDropdownOpen = !profileDropdownOpen;
+                if (profileDropdownOpen) profileDropdown.reset();
                 this.rebuildWidgets();
             })
             .bounds(175, 10, 145, 20)
@@ -131,7 +154,7 @@ public class PatternMatchesScreen extends ModScreen {
 
     private void addProfileDropdownOptions() {
         if (!profileDropdownOpen) return;
-        for (Button option : ProfileDropdown.createOptions(175, 30, 145, selectedProfileId, profileId -> {
+        for (Button option : profileDropdown.createOptions(this.width, this.height, 175, 10, 145, 20, selectedProfileId, profileId -> {
             selectedProfileId = profileId;
             profileDropdownOpen = false;
             scrollOffset = 0;
@@ -145,13 +168,14 @@ public class PatternMatchesScreen extends ModScreen {
 
     @Override
     public void render(GuiGraphicsExtractor guiGraphics, int mouseX, int mouseY, float delta) {
+        if (collectionRevision != CollectionManager.getInstance().getRevision()) loadPatternMatches();
         // Don't fill background - let text render properly
 
         // Title
         guiGraphics.centeredText(this.font, "§l§nPattern Matches", this.width / 2, 10, 0xFFFFFFFF);
 
         // Count
-        int totalPieces = patternMatches.stream().mapToInt(e -> e.pieces.size()).sum();
+        int totalPieces = rows.size();
         String info = "§7Total: §e" + patternMatches.size() + " §7pattern types | §e" + totalPieces + " §7pieces";
         guiGraphics.centeredText(this.font, info, this.width / 2, 30, 0xFFFFFFFF);
 
@@ -169,7 +193,7 @@ public class PatternMatchesScreen extends ModScreen {
 
         super.render(guiGraphics, mouseX, mouseY, delta);
         if (profileDropdownOpen) {
-            ProfileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 175, 10, 145, 20, selectedProfileId);
+            profileDropdown.renderModal(guiGraphics, this.font, this.width, this.height, 175, 10, 145, 20, selectedProfileId);
         }
     }
 
@@ -205,27 +229,15 @@ public class PatternMatchesScreen extends ModScreen {
         // Separator
         guiGraphics.fill(20, startY + 12, this.width - 20, startY + 13, 0xFF555555);
 
-        // Build flat list of rows
-        List<PatternRow> rows = new ArrayList<>();
-        for (PatternMatchEntry entry : patternMatches) {
-            for (int i = 0; i < entry.pieces.size(); i++) {
-                PatternRow row = new PatternRow();
-                row.patternType = entry.patternType;
-                row.piece = entry.pieces.get(i);
-                row.isFirst = (i == 0);
-                row.description = getPatternDescription(entry.patternType, row.piece.getHexcode());
-                rows.add(row);
-            }
-        }
-
         // Cache visible rows for click detection
         cachedRows.clear();
-        int maxVisible = (this.height - 100) / rowHeight;
+        scrollOffset = viewport().clampOffset(scrollOffset, rows.size());
+        int maxVisible = viewport().visibleItems();
         int endIndex = Math.min(scrollOffset + maxVisible, rows.size());
 
         for (int i = scrollOffset; i < endIndex; i++) {
             PatternRow row = rows.get(i);
-            int y = startY + 20 + ((i - scrollOffset) * rowHeight);
+            int y = viewport().rowY(i, scrollOffset);
 
             // Add click area bounds to the row
             row.clickY = y;
@@ -236,10 +248,10 @@ public class PatternMatchesScreen extends ModScreen {
         }
 
         // Draw scrollbar if needed
-        if (rows.size() > maxVisible) {
+        if (maxVisible > 0 && rows.size() > maxVisible) {
             int scrollbarX = this.width - 15;
-            int scrollbarY = startY + 20;
-            int scrollbarHeight = maxVisible * rowHeight;
+            int scrollbarY = viewport().top();
+            int scrollbarHeight = viewport().height();
             ScrollbarRenderer.renderVerticalScrollbar(guiGraphics, scrollbarX, scrollbarY, scrollbarHeight,
                 scrollOffset, rows.size(), maxVisible);
         }
@@ -381,7 +393,7 @@ public class PatternMatchesScreen extends ModScreen {
 
         if (profileDropdownOpen) {
             if (button == 0) {
-                ProfileDropdown.getSelectedOption(mouseX, mouseY, 175, 10, 145, 20).ifPresent(profileId -> {
+                profileDropdown.getSelectedOption(mouseX, mouseY, this.width, this.height, 175, 10, 145, 20).ifPresent(profileId -> {
                     selectedProfileId = profileId;
                     scrollOffset = 0;
                     contextMenu = null;
@@ -402,19 +414,20 @@ public class PatternMatchesScreen extends ModScreen {
 
         // Check scrollbar click (left click only)
         if (button == 0) {
-            int totalRows = patternMatches.stream().mapToInt(e -> e.pieces.size()).sum();
-            int maxVisible = (this.height - 100) / 20;
+            int totalRows = rows.size();
+            int maxVisible = viewport().visibleItems();
 
-            if (totalRows > maxVisible) {
+            if (maxVisible > 0 && totalRows > maxVisible) {
                 int startY = 55;
                 int rowHeight = 20;
                 int scrollbarX = this.width - 15;
-                int scrollbarY = startY + 20;
-                int scrollbarHeight = maxVisible * rowHeight;
+                int scrollbarY = viewport().top();
+                int scrollbarHeight = viewport().height();
 
                 if (ScrollbarRenderer.isMouseOverScrollbar(mouseX, mouseY, scrollbarX, scrollbarY, scrollbarHeight)) {
                     isDraggingScrollbar = true;
-                    int maxScroll = Math.max(0, totalRows - maxVisible);
+                    cachedRows.clear();
+                    int maxScroll = viewport().maxScroll(totalRows);
                     scrollOffset = ScrollbarRenderer.calculateScrollFromDrag(mouseY, scrollbarY, scrollbarHeight,
                         totalRows, maxVisible);
                     scrollOffset = Math.clamp(scrollOffset, 0, maxScroll);
@@ -424,9 +437,10 @@ public class PatternMatchesScreen extends ModScreen {
         }
 
         // Right click on rows opens guiGraphics menu
-        if (button == 1) {
+        if (button == 1 && viewport().indexAt(mouseY, scrollOffset,
+                rows.size()) >= 0) {
             for (PatternRow row : cachedRows) {
-                if (mouseY >= row.clickY && mouseY <= row.clickY + row.clickHeight) {
+                if (mouseY >= row.clickY && mouseY < row.clickY + row.clickHeight) {
                     showContextMenu(row, (int) mouseX, (int) mouseY);
                     return true;
                 }
@@ -517,9 +531,15 @@ public class PatternMatchesScreen extends ModScreen {
 
     @Override
     public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        if (profileDropdownOpen) {
+            profileDropdown.scroll(verticalAmount, this.width, this.height, 175, 10, 145, 20);
+            this.rebuildWidgets();
+            return true;
+        }
+        cachedRows.clear();
         // Count total rows
-        int totalRows = patternMatches.stream().mapToInt(e -> e.pieces.size()).sum();
-        int maxScroll = Math.max(0, totalRows - 20);
+        int totalRows = rows.size();
+        int maxScroll = viewport().maxScroll(totalRows);
 
         if (verticalAmount > 0) {
             scrollOffset = Math.max(0, scrollOffset - 1);
@@ -532,15 +552,17 @@ public class PatternMatchesScreen extends ModScreen {
 
     @Override
     public boolean mouseDragged(MouseButtonEvent click, double deltaX, double deltaY) {
+        if (profileDropdownOpen) return true;
         if (isDraggingScrollbar && click.button() == 0) {
-            int totalRows = patternMatches.stream().mapToInt(e -> e.pieces.size()).sum();
-            int maxVisible = (this.height - 100) / 20;
+            cachedRows.clear();
+            int totalRows = rows.size();
+            int maxVisible = viewport().visibleItems();
             int startY = 55;
             int rowHeight = 20;
-            int scrollbarY = startY + 20;
-            int scrollbarHeight = maxVisible * rowHeight;
+            int scrollbarY = viewport().top();
+            int scrollbarHeight = viewport().height();
 
-            int maxScroll = Math.max(0, totalRows - maxVisible);
+            int maxScroll = viewport().maxScroll(totalRows);
             scrollOffset = ScrollbarRenderer.calculateScrollFromDrag(click.y(), scrollbarY, scrollbarHeight,
                 totalRows, maxVisible);
             scrollOffset = Math.clamp(scrollOffset, 0, maxScroll);

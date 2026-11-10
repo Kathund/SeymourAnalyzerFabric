@@ -6,20 +6,64 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
 import schnerry.seymouranalyzer.gui.ModScreen;
+import schnerry.seymouranalyzer.SeymourAnalyzer;
+import schnerry.seymouranalyzer.gui.ScrollbarRenderer;
 
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 
 /**
  * Custom GUI screen for editing match priorities with drag-and-drop reordering
  */
 public class PriorityEditorScreen extends ModScreen {
+    private final Draft draft;
     private final List<MatchPriority> priorities;
+    private int scrollOffset;
+    private boolean draggingScrollbar;
+    private boolean saveFailed;
+
+    static final class Draft {
+        final List<MatchPriority> priorities;
+        final EnumMap<MatchPriority, Integer> colors = new EnumMap<>(MatchPriority.class);
+
+        Draft(ClothConfig config) {
+            priorities = new ArrayList<>(config.getMatchPriorities());
+            for (MatchPriority priority : MatchPriority.values()) {
+                colors.put(priority, config.getHighlightColor(priority));
+            }
+        }
+
+        void reset() {
+            priorities.clear();
+            priorities.addAll(ClothConfig.getDefaultMatchPriorities());
+            for (MatchPriority priority : MatchPriority.values()) {
+                colors.put(priority, priority.getDefaultColor());
+            }
+        }
+
+        boolean save(ClothConfig config) {
+            Draft previous = new Draft(config);
+            apply(config);
+            if (config.save()) return true;
+            previous.apply(config);
+            return false;
+        }
+
+        void apply(ClothConfig config) {
+            config.setMatchPriorities(new ArrayList<>(priorities));
+            colors.forEach((priority, color) -> {
+                if (color == priority.getDefaultColor()) config.resetHighlightColor(priority);
+                else config.setHighlightColor(priority, color);
+            });
+        }
+    }
 
     private int draggedIndex = -1;
     private int hoveredIndex = -1;
     private double dragStartY = 0;
     private double currentDragY = 0;
+    private int dragOriginY;
 
     private static final int ITEM_HEIGHT = 30;
     private static final int ITEM_SPACING = 2;
@@ -29,19 +73,21 @@ public class PriorityEditorScreen extends ModScreen {
 
     public PriorityEditorScreen(Screen parent) {
         super(Component.literal("Match Priority Editor"), parent);
-        this.priorities = new ArrayList<>(ClothConfig.getInstance().getMatchPriorities());
+        this.draft = new Draft(ClothConfig.getInstance());
+        this.priorities = draft.priorities;
     }
 
     @Override
     protected void init() {
         super.init();
 
-        // Done button
-        this.addRenderableWidget(Button.builder(Component.literal("Done"), button -> {
-            ClothConfig.getInstance().setMatchPriorities(priorities);
-            ClothConfig.getInstance().save();
-            this.onClose();
-        }).bounds(this.width / 2 - 155, this.height - 28, 150, 20).build());
+        scrollOffset = viewport().clampOffset(scrollOffset, priorities.size());
+        draggedIndex = -1;
+        draggingScrollbar = false;
+
+        // Save button
+        this.addRenderableWidget(Button.builder(Component.literal("Save"), button -> saveChanges())
+            .bounds(this.width / 2 - 155, this.height - 28, 150, 20).build());
 
         // Cancel button
         this.addRenderableWidget(Button.builder(Component.literal("Cancel"), button -> this.onClose())
@@ -49,13 +95,24 @@ public class PriorityEditorScreen extends ModScreen {
 
         // Reset to defaults button – resets both priority order AND all highlight colors
         this.addRenderableWidget(Button.builder(Component.literal("Reset All to Defaults"), button -> {
-            priorities.clear();
-            priorities.addAll(ClothConfig.getDefaultMatchPriorities());
-            for (MatchPriority p : MatchPriority.values()) {
-                ClothConfig.getInstance().resetHighlightColor(p);
-            }
-            ClothConfig.getInstance().save();
+            draft.reset();
+            scrollOffset = 0;
         }).bounds(this.width / 2 - 90, this.height - 52, 180, 20).build());
+    }
+
+    private void saveChanges() {
+        try {
+            ClothConfig config = ClothConfig.getInstance();
+            saveFailed = !draft.save(config);
+            if (saveFailed) return;
+            if (minecraft != null && minecraft.player != null) {
+                minecraft.player.sendSystemMessage(Component.literal("§a[Seymour] Priority order and colors saved."));
+            }
+            onClose();
+        } catch (Exception exception) {
+            saveFailed = true;
+            SeymourAnalyzer.LOGGER.error("Failed to save priority settings; keeping the draft open", exception);
+        }
     }
 
     @Override
@@ -68,36 +125,28 @@ public class PriorityEditorScreen extends ModScreen {
             Component.literal("Drag to reorder • Higher = Priority for highlights"),
             this.width / 2, 35, 0xFFAAAAAA);
 
-        // Calculate list position
+        if (saveFailed) {
+            guiGraphics.centeredText(this.font, "Save failed; check the log. Your draft is still open.",
+                this.width / 2, 47, 0xFFFF5555);
+        }
         int listX = (this.width - LIST_WIDTH) / 2;
-        int listY = LIST_START_Y;
+        var viewport = viewport();
+        scrollOffset = viewport.clampOffset(scrollOffset, priorities.size());
+        hoveredIndex = draggedIndex == -1 ? indexAt(mouseX, mouseY) : -1;
 
-        // Update hovered index
-        hoveredIndex = -1;
-        if (draggedIndex == -1) {
-            for (int i = 0; i < priorities.size(); i++) {
-                int itemY = listY + i * (ITEM_HEIGHT + ITEM_SPACING);
-                if (mouseX >= listX && mouseX <= listX + LIST_WIDTH &&
-                    mouseY >= itemY && mouseY <= itemY + ITEM_HEIGHT) {
-                    hoveredIndex = i;
-                    break;
-                }
+        guiGraphics.enableScissor(listX, viewport.top(), listX + LIST_WIDTH, viewport.bottom());
+        for (int i = scrollOffset; i < Math.min(priorities.size(), scrollOffset + viewport.visibleItems()); i++) {
+            if (i != draggedIndex) {
+                renderPriorityItem(guiGraphics, priorities.get(i), listX, viewport.rowY(i, scrollOffset), i);
             }
         }
-
-        // Render priority items
-        for (int i = 0; i < priorities.size(); i++) {
-            if (i == draggedIndex) continue; // Skip the dragged item for now
-
-            int itemY = listY + i * (ITEM_HEIGHT + ITEM_SPACING);
-            renderPriorityItem(guiGraphics, priorities.get(i), listX, itemY, i);
-        }
-
-        // Render dragged item on top
         if (draggedIndex >= 0 && draggedIndex < priorities.size()) {
-            int dragY = (int)(LIST_START_Y + draggedIndex * (ITEM_HEIGHT + ITEM_SPACING) + (currentDragY - dragStartY));
+            int dragY = (int) (dragOriginY + currentDragY - dragStartY);
             renderPriorityItem(guiGraphics, priorities.get(draggedIndex), listX, dragY, draggedIndex);
         }
+        guiGraphics.disableScissor();
+        ScrollbarRenderer.renderVerticalScrollbar(guiGraphics, listX + LIST_WIDTH + 4,
+            viewport.top(), viewport.height(), scrollOffset, priorities.size(), viewport.visibleItems());
 
         super.render(guiGraphics, mouseX, mouseY, delta);
     }
@@ -130,7 +179,7 @@ public class PriorityEditorScreen extends ModScreen {
         // ── Color swatch ─────────────────────────────────────────────────────
         int swatchX = getSwatchX(x);
         int swatchY = y + (ITEM_HEIGHT - SWATCH_SIZE) / 2;
-        int color = ClothConfig.getInstance().getHighlightColor(priority);
+        int color = draft.colors.get(priority);
         // Checkerboard background (to show alpha)
         for (int cx = 0; cx < SWATCH_SIZE; cx += 4) {
             for (int cy = 0; cy < SWATCH_SIZE; cy += 4) {
@@ -163,74 +212,99 @@ public class PriorityEditorScreen extends ModScreen {
         return rowX + LIST_WIDTH - 20 - SWATCH_SIZE - 8;
     }
 
+    private ScrollbarRenderer.Viewport viewport() {
+        return ScrollbarRenderer.viewport(this.height, LIST_START_Y, 60, ITEM_HEIGHT + ITEM_SPACING);
+    }
+
+    private int indexAt(double mouseX, double mouseY) {
+        int listX = (this.width - LIST_WIDTH) / 2;
+        var viewport = viewport();
+        if (mouseX < listX || mouseX >= listX + LIST_WIDTH) return -1;
+        int index = viewport.indexAt(mouseY, scrollOffset, priorities.size());
+        return index >= 0 && mouseY < viewport.rowY(index, scrollOffset) + ITEM_HEIGHT ? index : -1;
+    }
+
     @Override
     public boolean mouseClicked(MouseButtonEvent click, boolean isOutOfBounds) {
-        if (click.button() == 0) { // Left click
+        if (click.button() == 0) {
             int listX = (this.width - LIST_WIDTH) / 2;
-
-            for (int i = 0; i < priorities.size(); i++) {
-                int itemY = LIST_START_Y + i * (ITEM_HEIGHT + ITEM_SPACING);
-                if (click.x() >= listX && click.x() <= listX + LIST_WIDTH &&
-                    click.y() >= itemY && click.y() <= itemY + ITEM_HEIGHT) {
-
-                    // Check if click is on the color swatch
-                    int swatchX = getSwatchX(listX);
-                    int swatchY = itemY + (ITEM_HEIGHT - SWATCH_SIZE) / 2;
-                    if (click.x() >= swatchX && click.x() <= swatchX + SWATCH_SIZE &&
-                        click.y() >= swatchY && click.y() <= swatchY + SWATCH_SIZE) {
-                        // Open color picker for this priority
-                        if (this.minecraft != null) {
-                            this.minecraft.gui.setScreen(new ColorPickerScreen(this, priorities.get(i)));
-                        }
-                        return true;
+            var viewport = viewport();
+            if (viewport.maxScroll(priorities.size()) > 0 &&
+                ScrollbarRenderer.isMouseOverScrollbar(click.x(), click.y(), listX + LIST_WIDTH + 4,
+                    viewport.top(), viewport.height())) {
+                draggingScrollbar = true;
+                scrollFromScrollbar(click.y());
+                return true;
+            }
+            int index = indexAt(click.x(), click.y());
+            if (index >= 0) {
+                int itemY = viewport.rowY(index, scrollOffset);
+                int swatchX = getSwatchX(listX);
+                int swatchY = itemY + (ITEM_HEIGHT - SWATCH_SIZE) / 2;
+                if (click.x() >= swatchX && click.x() < swatchX + SWATCH_SIZE &&
+                    click.y() >= swatchY && click.y() < swatchY + SWATCH_SIZE) {
+                    MatchPriority priority = priorities.get(index);
+                    if (this.minecraft != null) {
+                        this.minecraft.gui.setScreen(new ColorPickerScreen(this, priority, draft.colors.get(priority),
+                            color -> draft.colors.put(priority, color)));
                     }
-
-                    // Otherwise start drag
-                    draggedIndex = i;
-                    dragStartY = click.y();
-                    currentDragY = click.y();
                     return true;
                 }
+                draggedIndex = index;
+                dragOriginY = itemY;
+                dragStartY = click.y();
+                currentDragY = click.y();
+                return true;
             }
         }
-
         return super.mouseClicked(click, isOutOfBounds);
     }
 
     @Override
     public boolean mouseReleased(MouseButtonEvent click) {
+        if (click.button() == 0 && draggingScrollbar) {
+            draggingScrollbar = false;
+            return true;
+        }
         if (click.button() == 0 && draggedIndex >= 0) {
-            // Calculate drop position
-            int listY = LIST_START_Y;
-            int itemTotalHeight = ITEM_HEIGHT + ITEM_SPACING;
-            int draggedItemY = (int)(listY + draggedIndex * itemTotalHeight + (currentDragY - dragStartY));
-            int draggedItemCenter = draggedItemY + ITEM_HEIGHT / 2;
-
-            // Find new index based on center position
-            int newIndex = Math.max(0, Math.min(priorities.size() - 1,
-                (draggedItemCenter - listY + itemTotalHeight / 2) / itemTotalHeight));
-
-            // Reorder the list
+            var viewport = viewport();
+            int centerY = (int) (dragOriginY + currentDragY - dragStartY + ITEM_HEIGHT / 2);
+            int newIndex = Math.clamp(scrollOffset + Math.floorDiv(centerY - viewport.top(), ITEM_HEIGHT + ITEM_SPACING),
+                0, priorities.size() - 1);
             if (newIndex != draggedIndex) {
                 MatchPriority item = priorities.remove(draggedIndex);
                 priorities.add(newIndex, item);
             }
-
             draggedIndex = -1;
             return true;
         }
-
         return super.mouseReleased(click);
     }
 
     @Override
     public boolean mouseDragged(MouseButtonEvent click, double deltaX, double deltaY) {
+        if (click.button() == 0 && draggingScrollbar) {
+            scrollFromScrollbar(click.y());
+            return true;
+        }
         if (click.button() == 0 && draggedIndex >= 0) {
             currentDragY = click.y();
             return true;
         }
-
         return super.mouseDragged(click, deltaX, deltaY);
     }
-}
 
+    private void scrollFromScrollbar(double mouseY) {
+        var viewport = viewport();
+        scrollOffset = viewport.clampOffset(ScrollbarRenderer.calculateScrollFromDrag(mouseY, viewport.top(),
+            viewport.height(), priorities.size(), viewport.visibleItems()), priorities.size());
+    }
+
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double horizontalAmount, double verticalAmount) {
+        if (verticalAmount != 0) {
+            scrollOffset = viewport().clampOffset(scrollOffset + (verticalAmount > 0 ? -1 : 1), priorities.size());
+        }
+        return true;
+    }
+}
