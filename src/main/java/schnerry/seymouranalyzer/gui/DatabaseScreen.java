@@ -12,7 +12,6 @@ import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.CharacterEvent;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.network.chat.Component;
-import org.lwjgl.glfw.GLFW;
 import schnerry.seymouranalyzer.SeymourAnalyzer;
 import schnerry.seymouranalyzer.config.ClothConfig;
 import schnerry.seymouranalyzer.data.ArmorPiece;
@@ -1339,8 +1338,8 @@ public class DatabaseScreen extends ModScreen {
     private void updateExpandedPiece(int mouseX, int mouseY) {
         // Check if shift is held using InputUtil
         Window window = Minecraft.getInstance().getWindow();
-        boolean shiftHeld = InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_SHIFT)
-                         || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_SHIFT);
+        boolean shiftHeld = InputConstants.isKeyDown(InputConstants.KEY_LSHIFT)
+                         || InputConstants.isKeyDown(InputConstants.KEY_RSHIFT);
         isShiftHeld = shiftHeld;
 
         if (!shiftHeld) {

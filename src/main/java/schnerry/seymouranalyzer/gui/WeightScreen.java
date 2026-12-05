@@ -24,7 +24,6 @@ import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
-import org.lwjgl.glfw.GLFW;
 
 /** Workbook-based collection value calculator, opened with {@code /seymour weight}. */
 public final class WeightScreen extends ModScreen {
@@ -370,8 +369,8 @@ public final class WeightScreen extends ModScreen {
     private static String trim(String text, int limit) { return text.length() <= limit ? text : text.substring(0, limit - 1) + "…"; }
     private boolean isShiftHeld() {
         Window window = minecraft.getWindow();
-        return InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_SHIFT)
-            || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_SHIFT);
+        return InputConstants.isKeyDown(InputConstants.KEY_LSHIFT)
+            || InputConstants.isKeyDown(InputConstants.KEY_RSHIFT);
     }
     @Override public boolean mouseScrolled(double x, double y, double horizontal, double vertical) {
         if (profileDropdownOpen) {

@@ -27,7 +27,6 @@ import schnerry.seymouranalyzer.util.SkyBlockProfileTracker;
 import schnerry.seymouranalyzer.util.StringUtility;
 import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.Minecraft;
-import org.lwjgl.glfw.GLFW;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -154,8 +153,8 @@ public class HexTooltipRenderer {
 
                 // Determine precision based on shift key
                 Window window = Minecraft.getInstance().getWindow();
-                boolean shiftHeld = InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_SHIFT)
-                                 || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_SHIFT);
+                boolean shiftHeld = InputConstants.isKeyDown(InputConstants.KEY_LSHIFT)
+                                 || InputConstants.isKeyDown(InputConstants.KEY_RSHIFT);
                 String deFormat = shiftHeld ? "%.5f" : "%.2f";
 
                 // Build the second line: "Closest: Match Name - ΔE"
@@ -181,9 +180,8 @@ public class HexTooltipRenderer {
             }
 
             // DB Compare: show 3 closest pieces from user's database when shift is held
-            Window window2 = Minecraft.getInstance().getWindow();
-            boolean shiftHeld2 = InputConstants.isKeyDown(window2, GLFW.GLFW_KEY_LEFT_SHIFT)
-                               || InputConstants.isKeyDown(window2, GLFW.GLFW_KEY_RIGHT_SHIFT);
+            boolean shiftHeld2 = InputConstants.isKeyDown(InputConstants.KEY_LSHIFT)
+                               || InputConstants.isKeyDown(InputConstants.KEY_RSHIFT);
             if (shiftHeld2 && ClothConfig.getInstance().isDbCompareEnabled()) {
                 String selfUuid = ItemStackUtils.getOrCreateItemUUID(stack);
                 DBCompareMode mode = ClothConfig.getInstance().getDbCompareMode();

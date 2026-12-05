@@ -10,7 +10,6 @@ import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.resources.Identifier;
 import com.mojang.blaze3d.platform.InputConstants;
-import org.lwjgl.glfw.GLFW;
 import schnerry.seymouranalyzer.config.ConfigScreen;
 import schnerry.seymouranalyzer.debug.ItemDebugger;
 import schnerry.seymouranalyzer.gui.ArmorChecklistScreen;
@@ -38,31 +37,31 @@ public class KeyBindings {
         // O for Database GUI
         openDatabaseGuiKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
             "key.seymouranalyzer.opendatabasegui",
-            InputConstants.Type.KEYSYM,
-            GLFW.GLFW_KEY_O,
+            InputConstants.Type.KEYBOARD,
+            InputConstants.KEY_O,
             SEYMOURANALYZER_CATEGORY
         ));
 
         // I for Config GUI
         openConfigGuiKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
             "key.seymouranalyzer.openconfiggui",
-            InputConstants.Type.KEYSYM,
-            GLFW.GLFW_KEY_I,
+            InputConstants.Type.KEYBOARD,
+            InputConstants.KEY_I,
             SEYMOURANALYZER_CATEGORY
         ));
 
         // P for Checklist GUI
         openChecklistGuiKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
             "key.seymouranalyzer.openchecklistgui",
-            InputConstants.Type.KEYSYM,
-            GLFW.GLFW_KEY_P,
+            InputConstants.Type.KEYBOARD,
+            InputConstants.KEY_P,
             SEYMOURANALYZER_CATEGORY
         ));
 
         // No default key for debug capture (configurable in keybind settings)
         debugCaptureKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
             "key.seymouranalyzer.debugcapture",
-            InputConstants.Type.KEYSYM,
+            InputConstants.Type.KEYBOARD,
             InputConstants.UNKNOWN.getValue(),
             SEYMOURANALYZER_CATEGORY
         ));
@@ -70,7 +69,7 @@ public class KeyBindings {
         // No default key for copying piece hex (configurable in keybind settings)
         copyPieceKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
             "key.seymouranalyzer.copypiece",
-            InputConstants.Type.KEYSYM,
+            InputConstants.Type.KEYBOARD,
             InputConstants.UNKNOWN.getValue(),
             SEYMOURANALYZER_CATEGORY
         ));
@@ -78,7 +77,7 @@ public class KeyBindings {
         // No default key for opening piece in database search (configurable in keybind settings)
         openPieceInDBKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
             "key.seymouranalyzer.openpieceindb",
-            InputConstants.Type.KEYSYM,
+            InputConstants.Type.KEYBOARD,
             InputConstants.UNKNOWN.getValue(),
             SEYMOURANALYZER_CATEGORY
         ));
@@ -86,7 +85,7 @@ public class KeyBindings {
         // No default key for chest space highlight (configurable in keybind settings)
         highlightChestSpaceKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
             "key.seymouranalyzer.highlightchestspace",
-            InputConstants.Type.KEYSYM,
+            InputConstants.Type.KEYBOARD,
             InputConstants.UNKNOWN.getValue(),
             SEYMOURANALYZER_CATEGORY
         ));
@@ -145,8 +144,7 @@ public class KeyBindings {
 
     private static boolean isBoundKeyPress(InputConstants.Key boundKey, KeyEvent context) {
         return boundKey != InputConstants.UNKNOWN
-            && boundKey.getType() == InputConstants.Type.KEYSYM
+            && boundKey.getType() == InputConstants.Type.KEYBOARD
             && boundKey.getValue() == context.key();
     }
 }
-

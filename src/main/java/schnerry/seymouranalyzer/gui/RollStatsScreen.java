@@ -1,8 +1,6 @@
 package schnerry.seymouranalyzer.gui;
 
 import com.mojang.blaze3d.platform.InputConstants;
-import com.mojang.blaze3d.platform.Window;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
@@ -10,7 +8,6 @@ import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.CharacterEvent;
 import net.minecraft.network.chat.Component;
-import org.lwjgl.glfw.GLFW;
 import schnerry.seymouranalyzer.gambling.RollStatsManager;
 import schnerry.seymouranalyzer.util.ColorMath;
 
@@ -211,9 +208,8 @@ public class RollStatsScreen extends ModScreen {
     }
 
     private void updateExpandedRoll(int mouseX, int mouseY) {
-        Window window = Minecraft.getInstance().getWindow();
-        isShiftHeld = InputConstants.isKeyDown(window, GLFW.GLFW_KEY_LEFT_SHIFT)
-            || InputConstants.isKeyDown(window, GLFW.GLFW_KEY_RIGHT_SHIFT);
+        isShiftHeld = InputConstants.isKeyDown(InputConstants.KEY_LSHIFT)
+            || InputConstants.isKeyDown(InputConstants.KEY_RSHIFT);
         if (!isShiftHeld) {
             expandedRollTimestamp = -1L;
             return;
